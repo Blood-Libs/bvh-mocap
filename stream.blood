@@ -1,0 +1,699 @@
+/// Zero-allocation streaming parser for Biovision Hierarchy (`.bvh`) files.
+///
+/// Both `BvhStream` (skeleton hierarchy + motion header) and `FrameCursor`
+/// (per-value / per-frame motion streaming) are `@derive(Copy)` value types that
+/// perform **zero heap allocations** over a borrowed `[u8]` slice — verifiable
+/// under `@budget(max_heap_allocs: 0)`.
+namespace bvh_mocap
+
+priv const ST_START: u8 = 0u8
+priv const ST_HIERARCHY: u8 = 1u8
+priv const ST_HIERARCHY_DONE: u8 = 2u8
+priv const ST_MOTION_DONE: u8 = 3u8
+
+/// Zero-allocation joint record yielded in pre-order by `BvhStream.next_joint`.
+@derive(Eq, Show)
+pub struct JointSpan {
+    pub name: Span,
+    pub is_root: bool,
+    pub index: u64,
+    pub parent_index: Option<u64>,
+    pub depth: u64,
+    pub offset: Vec3,
+    pub channel_count: u8,
+    pub channel_base: u64,
+    pub channel_types: [u8; 9],
+    pub has_end_site: bool,
+    pub end_site: Vec3,
+}
+
+/// Borrow the joint name slice directly from the input buffer without allocating.
+@inline(always)
+pub fn JointSpan.name_bytes(j: JointSpan, data: [u8]) -> [u8] from { data } {
+    j.name.slice(data)
+}
+
+/// Return the `k`-th `Channel` (`0 <= k < j.channel_count`) of this streamed joint.
+@inline(always)
+pub fn JointSpan.channel(j: JointSpan, k: u64) -> Option<Channel> {
+    if k >= j.channel_count.to_u64() {
+        return .None
+    }
+    let .Some(ct) = ChannelType.from_code(j.channel_types[k]) else {
+        return .None
+    }
+    .Some(Channel.new(ct, j.channel_base + k))
+}
+
+/// Parsed `MOTION` section metadata returned by `BvhStream.read_motion_header`.
+@derive(Copy, Eq, Show)
+pub struct MotionHeader {
+    pub num_frames: u64,
+    pub frame_time: f64,
+    pub num_channels: u64,
+    pub data_offset: u64,
+    pub line: u64,
+}
+
+/// Advance past ASCII whitespace (` `, `\t`, `\r`, `\n`, `\x0b`, `\x0c`), updating `line`.
+@inline(always)
+priv fn skip_ws(data: [u8], pos0: u64, line0: u64) -> (u64, u64) {
+    let pos: u64 = pos0
+    let line: u64 = line0
+    let n: u64 = data.len()
+    while pos < n {
+        let b: u8 = data[pos]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            pos += 1u64
+        } else if b == 10u8 {
+            pos += 1u64
+            line += 1u64
+        } else {
+            break
+        }
+    }
+    (pos, line)
+}
+
+/// Read the next delimiter-separated word token (`{`, `}`, `:`, or run of non-ws/non-punct).
+@inline
+priv fn next_token(data: [u8], pos0: u64, line0: u64) -> (Span, u64, u64) {
+    let (pos, line) = skip_ws(data, pos0, line0)
+    let n: u64 = data.len()
+    if pos >= n {
+        return (Span.EMPTY, pos, line)
+    }
+    let b0: u8 = data[pos]
+    if b0 == 123u8 || b0 == 125u8 || b0 == 58u8 {
+        return (Span.new(pos, pos + 1u64), pos + 1u64, line)
+    }
+    let start: u64 = pos
+    while pos < n {
+        let b: u8 = data[pos]
+        if is_ascii_ws(b) || b == 123u8 || b == 125u8 || b == 58u8 {
+            break
+        }
+        pos += 1u64
+    }
+    (Span.new(start, pos), pos, line)
+}
+
+/// Read a joint name following `ROOT` or `JOINT`.
+/// Supports names with internal spaces on the same line (stopping before `{`, `\r`, `\n`),
+/// as well as nonstandard formatting where the name is placed on the next line.
+priv fn read_joint_name(data: [u8], pos0: u64, line0: u64) -> (Span, u64, u64) fails { BvhError } {
+    let pos: u64 = pos0
+    let line: u64 = line0
+    let n: u64 = data.len()
+
+    // Skip horizontal spaces on the keyword line
+    while pos < n && is_ascii_hspace(data[pos]) {
+        pos += 1u64
+    }
+
+    // If the keyword line ended immediately, look on the next non-empty line
+    let multiline: bool = false
+    if pos >= n || data[pos] == 10u8 || data[pos] == 13u8 {
+        let (p2, l2) = skip_ws(data, pos, line)
+        pos = p2
+        line = l2
+        multiline = true
+    }
+
+    if pos >= n || data[pos] == 123u8 || data[pos] == 125u8 {
+        fail BvhError.MissingJointName { line: line }
+    }
+
+    let start: u64 = pos
+    if multiline {
+        // On a separate line, stop at whitespace or brace
+        while pos < n {
+            let b: u8 = data[pos]
+            if is_ascii_ws(b) || b == 123u8 || b == 125u8 {
+                break
+            }
+            pos += 1u64
+        }
+    } else {
+        // On the same line as ROOT/JOINT, allow internal spaces until newline or '{'/'}'
+        while pos < n {
+            let b: u8 = data[pos]
+            if b == 10u8 || b == 13u8 || b == 123u8 || b == 125u8 {
+                break
+            }
+            pos += 1u64
+        }
+    }
+
+    let end: u64 = pos
+    while end > start && is_ascii_hspace(data[end - 1u64]) {
+        end -= 1u64
+    }
+    if end <= start {
+        fail BvhError.MissingJointName { line: line }
+    }
+    (Span.new(start, end), pos, line)
+}
+
+/// Read an `OFFSET <x> <y> <z>` triple (`OFFSET` keyword already consumed).
+priv fn read_offset_vec3(data: [u8], pos0: u64, line0: u64) -> (Vec3, u64, u64) fails { BvhError } {
+    let (p1, l1) = skip_ws(data, pos0, line0)
+    let sx: FloatScan = scan_f64_at(data, p1)
+    if !sx.ok {
+        fail BvhError.InvalidOffset { line: l1, axis: .X }
+    }
+
+    let (p2, l2) = skip_ws(data, sx.next_pos, l1)
+    let sy: FloatScan = scan_f64_at(data, p2)
+    if !sy.ok {
+        fail BvhError.InvalidOffset { line: l2, axis: .Y }
+    }
+
+    let (p3, l3) = skip_ws(data, sy.next_pos, l2)
+    let sz: FloatScan = scan_f64_at(data, p3)
+    if !sz.ok {
+        fail BvhError.InvalidOffset { line: l3, axis: .Z }
+    }
+
+    (Vec3.new(sx.value, sy.value, sz.value), sz.next_pos, l3)
+}
+
+/// Zero-allocation streaming reader for `.bvh` `HIERARCHY` and `MOTION` headers.
+@derive(Eq, Show)
+pub struct BvhStream {
+    pub pos: u64,
+    pub line: u64,
+    pub state: u8,
+    pub limits: BvhLimits,
+    pub open_depth: u64,
+    pub joint_count: u64,
+    pub channel_count: u64,
+    pub expect_close_after_end_site: bool,
+    priv parent_stack: [u64; 64],
+}
+
+/// Create a `BvhStream` with default `BvhLimits`.
+pub fn BvhStream.new(data: [u8]) -> BvhStream {
+    let _ = data.len()
+    BvhStream.with_limits(BvhLimits.default())
+}
+
+/// Create a `BvhStream` with custom `BvhLimits`.
+pub fn BvhStream.with_limits(limits: BvhLimits) -> BvhStream {
+    BvhStream {
+        pos: 0u64,
+        line: 1u64,
+        state: ST_START,
+        limits: limits,
+        open_depth: 0u64,
+        joint_count: 0u64,
+        channel_count: 0u64,
+        expect_close_after_end_site: false,
+        parent_stack: [0u64; 64],
+    }
+}
+
+/// Total channels accumulated across all joints streamed so far.
+@inline(always)
+pub fn BvhStream.num_channels(s: BvhStream) -> u64 {
+    s.channel_count
+}
+
+/// Total joints streamed so far.
+@inline(always)
+pub fn BvhStream.num_joints(s: BvhStream) -> u64 {
+    s.joint_count
+}
+
+/// Read the next joint in pre-order from `HIERARCHY`, returning `.None` once the
+/// hierarchy ends (leaving the stream positioned at `MOTION`).
+/// Performs zero heap allocations.
+pub fn BvhStream.next_joint(mut s: BvhStream, data: [u8]) -> Option<JointSpan> fails { BvhError } {
+    if s.state == ST_HIERARCHY_DONE || s.state == ST_MOTION_DONE {
+        return .None
+    }
+
+    if s.state == ST_START {
+        let (p0, l0) = skip_ws(data, s.pos, s.line)
+        s.pos = p0
+        s.line = l0
+        if s.pos >= data.len() {
+            fail BvhError.EmptyInput
+        }
+        let (kw, p1, l1) = next_token(data, s.pos, s.line)
+        if !bytes_eq_str_ci(kw.slice(data), "HIERARCHY") {
+            fail BvhError.MissingHierarchy { line: l1 }
+        }
+        s.pos = p1
+        s.line = l1
+        s.state = ST_HIERARCHY
+    }
+
+    loop {
+        let (tok, p_after, l_tok) = next_token(data, s.pos, s.line)
+        if tok.is_empty() {
+            if s.open_depth > 0u64 {
+                fail BvhError.UnbalancedBraces { line: l_tok }
+            }
+            if s.joint_count == 0u64 {
+                fail BvhError.MissingRoot { line: l_tok }
+            }
+            s.pos = p_after
+            s.line = l_tok
+            s.state = ST_HIERARCHY_DONE
+            return .None
+        }
+
+        let tb: [u8] = tok.slice(data)
+
+        // Closing brace '}'
+        if tb.len() == 1u64 && tb[0u64] == 125u8 {
+            if s.open_depth == 0u64 {
+                fail BvhError.UnbalancedBraces { line: l_tok }
+            }
+            s.open_depth -= 1u64
+            s.expect_close_after_end_site = false
+            s.pos = p_after
+            s.line = l_tok
+            continue
+        }
+
+        if s.expect_close_after_end_site {
+            fail BvhError.ExpectedCloseBrace { line: l_tok }
+        }
+
+        // Start of MOTION section
+        if bytes_eq_str_ci(tb, "MOTION") {
+            if s.open_depth > 0u64 {
+                fail BvhError.UnbalancedBraces { line: l_tok }
+            }
+            if s.joint_count == 0u64 {
+                fail BvhError.MissingRoot { line: l_tok }
+            }
+            // Keep `s.pos` pointing before MOTION so `read_motion_header` consumes it
+            s.state = ST_HIERARCHY_DONE
+            return .None
+        }
+
+        let is_root: bool = bytes_eq_str_ci(tb, "ROOT")
+        let is_joint: bool = if is_root { false } else { bytes_eq_str_ci(tb, "JOINT") }
+
+        if !is_root && !is_joint {
+            fail BvhError.UnexpectedToken { line: l_tok, offset: tok.start }
+        }
+
+        if is_root && s.open_depth != 0u64 {
+            fail BvhError.UnexpectedToken { line: l_tok, offset: tok.start }
+        }
+        if is_joint && s.open_depth == 0u64 {
+            fail BvhError.MissingRoot { line: l_tok }
+        }
+
+        let max_d: u64 = if s.limits.max_depth < MAX_STREAM_DEPTH {
+            s.limits.max_depth
+        } else {
+            MAX_STREAM_DEPTH
+        }
+        if s.open_depth >= max_d {
+            fail BvhError.MaxDepthExceeded { line: l_tok, limit: max_d }
+        }
+        if s.joint_count >= s.limits.max_joints {
+            fail BvhError.MaxJointsExceeded { line: l_tok, limit: s.limits.max_joints }
+        }
+
+        // Read joint name
+        let (name_span, p_name, l_name) = read_joint_name(data, p_after, l_tok)?
+
+        // Expect '{'
+        let (brace_tok, p_body, l_brace) = next_token(data, p_name, l_name)
+        let bb: [u8] = brace_tok.slice(data)
+        if bb.len() != 1u64 || bb[0u64] != 123u8 {
+            fail BvhError.ExpectedOpenBrace { line: l_brace }
+        }
+
+        let depth: u64 = s.open_depth
+        let parent_index: Option<u64> = if is_root {
+            .None
+        } else {
+            .Some(s.parent_stack[depth - 1u64])
+        }
+        let joint_idx: u64 = s.joint_count
+
+        let cur_pos: u64 = p_body
+        let cur_line: u64 = l_brace
+        let has_offset: bool = false
+        let offset_val: Vec3 = Vec3.ZERO
+        let has_channels: bool = false
+        let ch_count: u8 = 0u8
+        let ch_base: u64 = s.channel_count
+        let ch_types: [u8; 9] = [0u8; 9]
+        let has_end_site: bool = false
+        let end_site_val: Vec3 = Vec3.ZERO
+
+        // Read joint properties (`OFFSET`, `CHANNELS`, and optional leaf `End Site`)
+        loop {
+            let (ptok, p_next, l_ptok) = next_token(data, cur_pos, cur_line)
+            if ptok.is_empty() {
+                fail BvhError.UnbalancedBraces { line: l_ptok }
+            }
+            let pb: [u8] = ptok.slice(data)
+
+            if bytes_eq_str_ci(pb, "OFFSET") {
+                if has_offset {
+                    fail BvhError.UnexpectedToken { line: l_ptok, offset: ptok.start }
+                }
+                let (ov, po, lo) = read_offset_vec3(data, p_next, l_ptok)?
+                offset_val = ov
+                has_offset = true
+                cur_pos = po
+                cur_line = lo
+                continue
+            }
+
+            if bytes_eq_str_ci(pb, "CHANNELS") {
+                if has_channels {
+                    fail BvhError.UnexpectedToken { line: l_ptok, offset: ptok.start }
+                }
+                let (cnt_tok, pc1, lc1) = next_token(data, p_next, l_ptok)
+                let .Some(declared) = parse_u64_fast(cnt_tok.slice(data)) else {
+                    fail BvhError.InvalidChannelCount { line: lc1 }
+                }
+                if declared > MAX_JOINT_CHANNELS {
+                    fail BvhError.InvalidChannelCount { line: lc1 }
+                }
+                if s.channel_count + declared > s.limits.max_channels {
+                    fail BvhError.MaxChannelsExceeded { line: lc1, limit: s.limits.max_channels }
+                }
+                ch_base = s.channel_count
+                let ci: u64 = 0u64
+                let p_ch: u64 = pc1
+                let l_ch: u64 = lc1
+                while ci < declared {
+                    let (ct_tok, p_ct, l_ct) = next_token(data, p_ch, l_ch)
+                    if ct_tok.is_empty() {
+                        fail BvhError.ChannelCountMismatch {
+                            line: l_ct,
+                            expected: declared,
+                            actual: ci,
+                        }
+                    }
+                    let .Some(ct) = ChannelType.from_bytes(ct_tok.slice(data)) else {
+                        fail BvhError.InvalidChannelType { line: l_ct, offset: ct_tok.start }
+                    }
+                    ch_types[ci] = ct.code()
+                    p_ch = p_ct
+                    l_ch = l_ct
+                    ci += 1u64
+                }
+                ch_count = declared.to_u8()
+                s.channel_count += declared
+                has_channels = true
+                cur_pos = p_ch
+                cur_line = l_ch
+                continue
+            }
+
+            if bytes_eq_str_ci(pb, "End") {
+                if !has_offset {
+                    fail BvhError.MissingOffset { line: l_ptok }
+                }
+                let (site_tok, ps1, ls1) = next_token(data, p_next, l_ptok)
+                if !bytes_eq_str_ci(site_tok.slice(data), "Site") {
+                    fail BvhError.InvalidEndSite { line: ls1 }
+                }
+                let (es_open, ps2, ls2) = next_token(data, ps1, ls1)
+                let esob: [u8] = es_open.slice(data)
+                if esob.len() != 1u64 || esob[0u64] != 123u8 {
+                    fail BvhError.ExpectedOpenBrace { line: ls2 }
+                }
+                let (es_off_kw, ps3, ls3) = next_token(data, ps2, ls2)
+                if !bytes_eq_str_ci(es_off_kw.slice(data), "OFFSET") {
+                    fail BvhError.MissingOffset { line: ls3 }
+                }
+                let (es_vec, ps4, ls4) = read_offset_vec3(data, ps3, ls3)?
+                let (es_close, ps5, ls5) = next_token(data, ps4, ls4)
+                let escb: [u8] = es_close.slice(data)
+                if escb.len() != 1u64 || escb[0u64] != 125u8 {
+                    fail BvhError.ExpectedCloseBrace { line: ls5 }
+                }
+                has_end_site = true
+                end_site_val = es_vec
+                cur_pos = ps5
+                cur_line = ls5
+                break
+            }
+
+            // Next token is a child `JOINT` or closing `}` — leave it unconsumed
+            if (pb.len() == 1u64 && pb[0u64] == 125u8) || bytes_eq_str_ci(pb, "JOINT") {
+                break
+            }
+
+            if bytes_eq_str_ci(pb, "MOTION") {
+                fail BvhError.UnbalancedBraces { line: l_ptok }
+            }
+
+            fail BvhError.UnexpectedToken { line: l_ptok, offset: ptok.start }
+        }
+
+        if !has_offset {
+            fail BvhError.MissingOffset { line: cur_line }
+        }
+
+        s.parent_stack[depth] = joint_idx
+        s.open_depth = depth + 1u64
+        s.joint_count += 1u64
+        s.expect_close_after_end_site = has_end_site
+        s.pos = cur_pos
+        s.line = cur_line
+
+        return .Some(JointSpan {
+            name: name_span,
+            is_root: is_root,
+            index: joint_idx,
+            parent_index: parent_index,
+            depth: depth,
+            offset: offset_val,
+            channel_count: ch_count,
+            channel_base: ch_base,
+            channel_types: ch_types,
+            has_end_site: has_end_site,
+            end_site: end_site_val,
+        })
+    }
+}
+
+/// Consume the `MOTION`, `Frames: <N>`, and `Frame Time: <dt>` header lines after
+/// `next_joint` has reached the end of `HIERARCHY`. Zero heap allocations.
+pub fn BvhStream.read_motion_header(mut s: BvhStream, data: [u8]) -> MotionHeader fails { BvhError } {
+    if s.state != ST_HIERARCHY_DONE {
+        // Drain remaining hierarchy joints if caller jumped directly to motion header
+        while s.next_joint(data)?.is_some() {}
+    }
+
+    let (m_tok, p1, l1) = next_token(data, s.pos, s.line)
+    if !bytes_eq_str_ci(m_tok.slice(data), "MOTION") {
+        fail BvhError.MissingMotionSection { line: l1 }
+    }
+
+    // `Frames:` `<count>` (supports `Frames: 10`, `Frames : 10`, `Frames:10`)
+    let (f_tok, p2, l2) = next_token(data, p1, l1)
+    if !bytes_eq_str_ci(f_tok.slice(data), "Frames") {
+        fail BvhError.MissingFramesHeader { line: l2 }
+    }
+    let (c_tok, p3, l3) = next_token(data, p2, l2)
+    let cb: [u8] = c_tok.slice(data)
+    if cb.len() != 1u64 || cb[0u64] != 58u8 {
+        fail BvhError.MissingFramesHeader { line: l3 }
+    }
+    let (nf_tok, p4, l4) = next_token(data, p3, l3)
+    let .Some(num_frames) = parse_u64_fast(nf_tok.slice(data)) else {
+        fail BvhError.InvalidFramesCount { line: l4 }
+    }
+    if num_frames > s.limits.max_frames {
+        fail BvhError.MaxFramesExceeded { line: l4, limit: s.limits.max_frames }
+    }
+    if s.channel_count > 0u64 && num_frames > s.limits.max_motion_values / s.channel_count {
+        fail BvhError.MaxFramesExceeded { line: l4, limit: s.limits.max_frames }
+    }
+
+    // `Frame` `Time` `:` `<seconds>`
+    let (ft1_tok, p5, l5) = next_token(data, p4, l4)
+    if !bytes_eq_str_ci(ft1_tok.slice(data), "Frame") {
+        fail BvhError.MissingFrameTimeHeader { line: l5 }
+    }
+    let (ft2_tok, p6, l6) = next_token(data, p5, l5)
+    if !bytes_eq_str_ci(ft2_tok.slice(data), "Time") {
+        fail BvhError.MissingFrameTimeHeader { line: l6 }
+    }
+    let (ftc_tok, p7, l7) = next_token(data, p6, l6)
+    let ftcb: [u8] = ftc_tok.slice(data)
+    if ftcb.len() != 1u64 || ftcb[0u64] != 58u8 {
+        fail BvhError.MissingFrameTimeHeader { line: l7 }
+    }
+
+    let (p8, l8) = skip_ws(data, p7, l7)
+    let sc_ft: FloatScan = scan_f64_at(data, p8)
+    if !sc_ft.ok || sc_ft.value < 0.0 || !sc_ft.value.is_finite() {
+        fail BvhError.InvalidFrameTime { line: l8 }
+    }
+
+    s.pos = sc_ft.next_pos
+    s.line = l8
+    s.state = ST_MOTION_DONE
+
+    MotionHeader {
+        num_frames: num_frames,
+        frame_time: sc_ft.value,
+        num_channels: s.channel_count,
+        data_offset: sc_ft.next_pos,
+        line: l8,
+    }
+}
+
+/// Zero-allocation streaming cursor over `MOTION` channel values.
+@derive(Copy, Eq, Show)
+pub struct FrameCursor {
+    pub pos: u64,
+    pub line: u64,
+    pub num_frames: u64,
+    pub num_channels: u64,
+    pub total_expected: u64,
+    pub values_read: u64,
+}
+
+/// Construct a `FrameCursor` directly from a parsed `MotionHeader`.
+@inline(always)
+pub fn FrameCursor.from_header(hdr: MotionHeader) -> FrameCursor {
+    FrameCursor {
+        pos: hdr.data_offset,
+        line: hdr.line,
+        num_frames: hdr.num_frames,
+        num_channels: hdr.num_channels,
+        total_expected: hdr.num_frames * hdr.num_channels,
+        values_read: 0u64,
+    }
+}
+
+/// Remaining unread scalar values across all frames.
+@inline(always)
+pub fn FrameCursor.remaining_values(c: FrameCursor) -> u64 {
+    if c.total_expected >= c.values_read { c.total_expected - c.values_read } else { 0u64 }
+}
+
+/// Current zero-based frame index.
+@inline(always)
+pub fn FrameCursor.current_frame(c: FrameCursor) -> u64 {
+    if c.num_channels == 0u64 { 0u64 } else { c.values_read / c.num_channels }
+}
+
+/// Read the next scalar channel value from the `MOTION` matrix with zero heap allocations.
+/// Returns `.None` after all `num_frames * num_channels` values have been read and verified
+/// to have no trailing values.
+@inline
+pub fn FrameCursor.next_value(mut c: FrameCursor, data: [u8]) -> Option<f64> fails { BvhError } {
+    let n: u64 = data.len()
+    let pos: u64 = c.pos
+    let line: u64 = c.line
+    while pos < n {
+        let b: u8 = data[pos]
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 11u8 || b == 12u8 {
+            pos += 1u64
+        } else if b == 10u8 {
+            pos += 1u64
+            line += 1u64
+        } else {
+            break
+        }
+    }
+    c.pos = pos
+    c.line = line
+
+    if c.values_read >= c.total_expected {
+        if pos < n {
+            // Trailing extra token(s) beyond `num_frames * num_channels`
+            fail BvhError.MotionCountMismatch {
+                expected: c.total_expected,
+                actual: c.values_read + 1u64,
+                expected_frames: c.num_frames,
+                expected_channels: c.num_channels,
+            }
+        }
+        return .None
+    }
+
+    if pos >= n {
+        fail BvhError.MotionCountMismatch {
+            expected: c.total_expected,
+            actual: c.values_read,
+            expected_frames: c.num_frames,
+            expected_channels: c.num_channels,
+        }
+    }
+
+    let sc: FloatScan = scan_f64_at(data, pos)
+    if !sc.ok {
+        let fr: u64 = if c.num_channels > 0u64 { c.values_read / c.num_channels } else { 0u64 }
+        let ch: u64 = if c.num_channels > 0u64 { c.values_read % c.num_channels } else { 0u64 }
+        fail BvhError.InvalidMotionValue { line: line, frame: fr, channel: ch }
+    }
+
+    c.pos = sc.next_pos
+    c.values_read += 1u64
+    .Some(sc.value)
+}
+
+/// Read one full frame (`num_channels` values) into a caller-provided slice `[f64]`
+/// with zero heap allocations. Returns `true` if a frame was read, or `false` at EOF.
+pub fn FrameCursor.read_frame_into(
+    mut c: FrameCursor,
+    data: [u8],
+    mut out: [f64],
+) -> bool fails { BvhError } {
+    if out.len() != c.num_channels {
+        fail BvhError.IncorrectFrameLength { expected: c.num_channels, actual: out.len() }
+    }
+    if c.num_channels == 0u64 {
+        c.finish(data)?
+        return false
+    }
+    if c.values_read >= c.total_expected {
+        c.finish(data)?
+        return false
+    }
+    let i: u64 = 0u64
+    let nc: u64 = c.num_channels
+    while i < nc {
+        let .Some(v) = c.next_value(data)? else {
+            fail BvhError.MotionCountMismatch {
+                expected: c.total_expected,
+                actual: c.values_read,
+                expected_frames: c.num_frames,
+                expected_channels: c.num_channels,
+            }
+        }
+        out[i] = v
+        i += 1u64
+    }
+    true
+}
+
+/// Verify that all expected values have been read and no trailing non-whitespace bytes exist.
+pub fn FrameCursor.finish(c: FrameCursor, data: [u8]) fails { BvhError } {
+    let (p, _) = skip_ws(data, c.pos, c.line)
+    if c.values_read != c.total_expected {
+        fail BvhError.MotionCountMismatch {
+            expected: c.total_expected,
+            actual: c.values_read,
+            expected_frames: c.num_frames,
+            expected_channels: c.num_channels,
+        }
+    }
+    if p < data.len() {
+        fail BvhError.MotionCountMismatch {
+            expected: c.total_expected,
+            actual: c.values_read + 1u64,
+            expected_frames: c.num_frames,
+            expected_channels: c.num_channels,
+        }
+    }
+}

@@ -1,0 +1,227 @@
+/// Core byte-span primitives, 3D axis descriptors, structured error diagnostics,
+/// and zero-allocation ASCII byte helpers for `bvh_mocap`.
+namespace bvh_mocap
+
+/// Half-open byte span `[start, end)` within a borrowed input slice `[u8]`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Empty byte span at offset 0.
+pub const Span.EMPTY: Span = Span { start: 0u64, end: 0u64 }
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Byte length of this span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the underlying byte slice of this span from `data` without allocating.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b < a { data[a..a] } else { data[a..b] }
+}
+
+/// Cardinal 3D coordinate axis.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// Numeric discriminant (`X = 0, Y = 1, Z = 2`).
+@inline(always)
+pub fn Axis.code(a: Axis) -> u8 {
+    match a {
+        .X => 0u8,
+        .Y => 1u8,
+        .Z => 2u8,
+    }
+}
+
+/// Lowercase axis label (`"x"`, `"y"`, `"z"`).
+@inline(always)
+pub fn Axis.as_str(a: Axis) -> str {
+    match a {
+        .X => "x",
+        .Y => "y",
+        .Z => "z",
+    }
+}
+
+/// Unit basis vector for this axis.
+@inline(always)
+pub fn Axis.vector(a: Axis) -> Vec3 {
+    match a {
+        .X => Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        .Y => Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        .Z => Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+    }
+}
+
+/// Copy-friendly parser, streaming, kinematics, validation, and writer error diagnostics.
+@derive(Copy, Eq, Show)
+pub enum BvhError {
+    EmptyInput,
+    MissingHierarchy { line: u64 },
+    UnexpectedToken { line: u64, offset: u64 },
+    MissingRoot { line: u64 },
+    MissingJointName { line: u64 },
+    ExpectedOpenBrace { line: u64 },
+    ExpectedCloseBrace { line: u64 },
+    UnbalancedBraces { line: u64 },
+    MaxDepthExceeded { line: u64, limit: u64 },
+    MaxJointsExceeded { line: u64, limit: u64 },
+    MaxChannelsExceeded { line: u64, limit: u64 },
+    MaxFramesExceeded { line: u64, limit: u64 },
+    MissingOffset { line: u64 },
+    InvalidOffset { line: u64, axis: Axis },
+    InvalidChannelCount { line: u64 },
+    InvalidChannelType { line: u64, offset: u64 },
+    ChannelCountMismatch { line: u64, expected: u64, actual: u64 },
+    InvalidEndSite { line: u64 },
+    MissingMotionSection { line: u64 },
+    MissingFramesHeader { line: u64 },
+    InvalidFramesCount { line: u64 },
+    MissingFrameTimeHeader { line: u64 },
+    InvalidFrameTime { line: u64 },
+    InvalidMotionValue { line: u64, frame: u64, channel: u64 },
+    MotionCountMismatch {
+        expected: u64,
+        actual: u64,
+        expected_frames: u64,
+        expected_channels: u64,
+    },
+    InvalidUtf8 { offset: u64 },
+    FrameOutOfBounds { frame: u64, len: u64 },
+    ChannelOutOfBounds { channel: u64, len: u64 },
+    IncorrectFrameLength { expected: u64, actual: u64 },
+    InvalidHierarchy { joint_index: u64 },
+}
+
+/// Line number associated with a `BvhError` (`0` when not line-scoped).
+pub fn BvhError.line(e: BvhError) -> u64 {
+    match e {
+        .EmptyInput => 0u64,
+        .MissingHierarchy { line } => line,
+        .UnexpectedToken { line, .. } => line,
+        .MissingRoot { line } => line,
+        .MissingJointName { line } => line,
+        .ExpectedOpenBrace { line } => line,
+        .ExpectedCloseBrace { line } => line,
+        .UnbalancedBraces { line } => line,
+        .MaxDepthExceeded { line, .. } => line,
+        .MaxJointsExceeded { line, .. } => line,
+        .MaxChannelsExceeded { line, .. } => line,
+        .MaxFramesExceeded { line, .. } => line,
+        .MissingOffset { line } => line,
+        .InvalidOffset { line, .. } => line,
+        .InvalidChannelCount { line } => line,
+        .InvalidChannelType { line, .. } => line,
+        .ChannelCountMismatch { line, .. } => line,
+        .InvalidEndSite { line } => line,
+        .MissingMotionSection { line } => line,
+        .MissingFramesHeader { line } => line,
+        .InvalidFramesCount { line } => line,
+        .MissingFrameTimeHeader { line } => line,
+        .InvalidFrameTime { line } => line,
+        .InvalidMotionValue { line, .. } => line,
+        .MotionCountMismatch { .. } => 0u64,
+        .InvalidUtf8 { .. } => 0u64,
+        .FrameOutOfBounds { .. } => 0u64,
+        .ChannelOutOfBounds { .. } => 0u64,
+        .IncorrectFrameLength { .. } => 0u64,
+        .InvalidHierarchy { .. } => 0u64,
+    }
+}
+
+/// True iff `b` is ASCII whitespace (` `, `\t`, `\n`, `\r`, `\x0b`, `\x0c`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+/// True iff `b` is horizontal ASCII whitespace (` ` or `\t`).
+@inline(always)
+pub fn is_ascii_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Lowercase an ASCII byte (`'A'..'Z'` -> `'a'..'z'`), leaving other bytes unchanged.
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Zero-allocation exact byte slice equality.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation ASCII case-insensitive byte slice equality.
+@inline
+pub fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation exact equality between `[u8]` and a `str` literal.
+@inline
+pub fn bytes_eq_str(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    bytes_eq(a, b)
+}
+
+/// Zero-allocation ASCII case-insensitive equality between `[u8]` and a `str` literal.
+@inline
+pub fn bytes_eq_str_ci(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    bytes_eq_ci(a, b)
+}
+
+/// Convert a UTF-8 byte slice to an owned `str`, failing with `BvhError.InvalidUtf8`.
+pub fn bytes_to_str(raw: [u8], base_offset: u64) -> str fails { BvhError } {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => fail BvhError.InvalidUtf8 { offset: base_offset + at },
+    }
+}

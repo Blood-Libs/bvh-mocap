@@ -1,0 +1,673 @@
+/// Core data model for Biovision Hierarchy (`.bvh`) 3D skeletal motion capture:
+/// 3D vectors (`Vec3`), 3×3 rotation matrices (`Mat3`), channel descriptors
+/// (`ChannelType`, `Channel`), parser safety limits (`BvhLimits`), skeleton joints
+/// (`JointData`), and the owned `Bvh` animation container.
+namespace bvh_mocap
+
+/// Maximum channels per single joint in the fixed-size streaming representation.
+pub const MAX_JOINT_CHANNELS: u64 = 9u64
+
+/// Maximum nesting depth supported by the zero-allocation streaming hierarchy reader.
+pub const MAX_STREAM_DEPTH: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// 3D Vector & 3x3 Rotation Matrix
+// ---------------------------------------------------------------------------
+
+/// 3D vector in right-handed BVH coordinates (Y-up by convention).
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Zero vector `(0.0, 0.0, 0.0)`.
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+/// Construct a `Vec3`.
+@inline(always)
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+/// Component-wise vector addition.
+@inline(always)
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+/// Component-wise vector subtraction.
+@inline(always)
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+/// Scalar multiplication.
+@inline(always)
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+/// Dot product `a · b`.
+@inline(always)
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+/// Cross product `a × b`.
+@inline(always)
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+/// Euclidean length `sqrt(x^2 + y^2 + z^2)`.
+@inline(always)
+pub fn Vec3.length(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+/// Euclidean distance between two 3D points.
+@inline(always)
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f64 {
+    Vec3.sub(a, b).length()
+}
+
+/// Component-wise minimum.
+@inline(always)
+pub fn Vec3.min_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.min(a.x, b.x),
+        y: std.f64.min(a.y, b.y),
+        z: std.f64.min(a.z, b.z),
+    }
+}
+
+/// Component-wise maximum.
+@inline(always)
+pub fn Vec3.max_comp(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f64.max(a.x, b.x),
+        y: std.f64.max(a.y, b.y),
+        z: std.f64.max(a.z, b.z),
+    }
+}
+
+/// Convert to `[f32; 3]` for single-precision consumers.
+@inline(always)
+pub fn Vec3.to_f32_array(v: Vec3) -> [f32; 3] {
+    [v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]
+}
+
+/// Row-major 3×3 rotation / linear transformation matrix.
+@derive(Eq, Show)
+pub struct Mat3 {
+    pub m00: f64,
+    pub m01: f64,
+    pub m02: f64,
+    pub m10: f64,
+    pub m11: f64,
+    pub m12: f64,
+    pub m20: f64,
+    pub m21: f64,
+    pub m22: f64,
+}
+
+/// 3×3 identity matrix.
+pub fn Mat3.identity() -> Mat3 {
+    Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+}
+
+/// Duplicate a `Mat3` value explicitly.
+@inline(always)
+pub fn Mat3.duplicate(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m01, m02: m.m02,
+        m10: m.m10, m11: m.m11, m12: m.m12,
+        m20: m.m20, m21: m.m21, m22: m.m22,
+    }
+}
+
+/// Degrees-to-radians conversion factor (`PI / 180.0`).
+priv const DEG_TO_RAD: f64 = 0.017_453_292_519_943_295
+
+/// Right-handed rotation matrix about the X axis by `degrees`.
+@inline
+pub fn Mat3.rot_x_deg(degrees: f64) -> Mat3 {
+    let (s, c) = (degrees * DEG_TO_RAD).sin_cos()
+    Mat3 {
+        m00: 1.0, m01: 0.0, m02: 0.0,
+        m10: 0.0, m11: c,   m12: -s,
+        m20: 0.0, m21: s,   m22: c,
+    }
+}
+
+/// Right-handed rotation matrix about the Y axis by `degrees`.
+@inline
+pub fn Mat3.rot_y_deg(degrees: f64) -> Mat3 {
+    let (s, c) = (degrees * DEG_TO_RAD).sin_cos()
+    Mat3 {
+        m00: c,   m01: 0.0, m02: s,
+        m10: 0.0, m11: 1.0, m12: 0.0,
+        m20: -s,  m21: 0.0, m22: c,
+    }
+}
+
+/// Right-handed rotation matrix about the Z axis by `degrees`.
+@inline
+pub fn Mat3.rot_z_deg(degrees: f64) -> Mat3 {
+    let (s, c) = (degrees * DEG_TO_RAD).sin_cos()
+    Mat3 {
+        m00: c,   m01: -s,  m02: 0.0,
+        m10: s,   m11: c,   m12: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0,
+    }
+}
+
+/// Matrix product `a * b`.
+@inline
+pub fn Mat3.mul(a: Mat3, b: Mat3) -> Mat3 {
+    Mat3 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22,
+    }
+}
+
+/// Matrix-vector product `m * v`.
+@inline(always)
+pub fn Mat3.mul_vec3(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z,
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z,
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z,
+    }
+}
+
+/// Matrix transpose `m^T` (equals inverse for orthogonal rotation matrices).
+@inline(always)
+pub fn Mat3.transpose(m: Mat3) -> Mat3 {
+    Mat3 {
+        m00: m.m00, m01: m.m10, m02: m.m20,
+        m10: m.m01, m11: m.m11, m12: m.m21,
+        m20: m.m02, m21: m.m12, m22: m.m22,
+    }
+}
+
+/// Matrix determinant `det(m)` (`+1.0` for proper 3D rotations).
+@inline
+pub fn Mat3.det(m: Mat3) -> f64 {
+    m.m00 * (m.m11 * m.m22 - m.m12 * m.m21)
+        - m.m01 * (m.m10 * m.m22 - m.m12 * m.m20)
+        + m.m02 * (m.m10 * m.m21 - m.m11 * m.m20)
+}
+
+// ---------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------
+
+/// The six BVH channel degrees of freedom.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChannelType {
+    PositionX,
+    PositionY,
+    PositionZ,
+    RotationX,
+    RotationY,
+    RotationZ,
+}
+
+/// Canonical numeric code matching variant order (`0..=5`).
+@inline(always)
+pub fn ChannelType.code(c: ChannelType) -> u8 {
+    match c {
+        .PositionX => 0u8,
+        .PositionY => 1u8,
+        .PositionZ => 2u8,
+        .RotationX => 3u8,
+        .RotationY => 4u8,
+        .RotationZ => 5u8,
+    }
+}
+
+/// Decode a `ChannelType` from its numeric code `0..=5`.
+@inline(always)
+pub fn ChannelType.from_code(code: u8) -> Option<ChannelType> {
+    match code {
+        0u8 => .Some(.PositionX),
+        1u8 => .Some(.PositionY),
+        2u8 => .Some(.PositionZ),
+        3u8 => .Some(.RotationX),
+        4u8 => .Some(.RotationY),
+        5u8 => .Some(.RotationZ),
+        _ => .None,
+    }
+}
+
+/// Parse a BVH channel name (`Xposition`..`Zrotation`, ASCII case-insensitive).
+@inline
+pub fn ChannelType.from_bytes(raw: [u8]) -> Option<ChannelType> {
+    if raw.len() != 9u64 {
+        return .None
+    }
+    let ax: u8 = ascii_lower(raw[0u64])
+    let kind: u8 = ascii_lower(raw[1u64])
+    if kind == 112u8 {
+        // 'p' -> position
+        if !bytes_eq_str_ci(raw[1u64..9u64], "position") {
+            return .None
+        }
+        match ax {
+            120u8 => .Some(.PositionX),
+            121u8 => .Some(.PositionY),
+            122u8 => .Some(.PositionZ),
+            _ => .None,
+        }
+    } else if kind == 114u8 {
+        // 'r' -> rotation
+        if !bytes_eq_str_ci(raw[1u64..9u64], "rotation") {
+            return .None
+        }
+        match ax {
+            120u8 => .Some(.RotationX),
+            121u8 => .Some(.RotationY),
+            122u8 => .Some(.RotationZ),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a BVH channel name from `str`.
+@inline
+pub fn ChannelType.from_str(s: str) -> Option<ChannelType> {
+    let b: [u8] = s
+    ChannelType.from_bytes(b)
+}
+
+/// Canonical BVH channel keyword (`"Xposition"`..`"Zrotation"`).
+@inline(always)
+pub fn ChannelType.as_str(c: ChannelType) -> str {
+    match c {
+        .PositionX => "Xposition",
+        .PositionY => "Yposition",
+        .PositionZ => "Zposition",
+        .RotationX => "Xrotation",
+        .RotationY => "Yrotation",
+        .RotationZ => "Zrotation",
+    }
+}
+
+/// True iff this channel is a rotation degree of freedom.
+@inline(always)
+pub fn ChannelType.is_rotation(c: ChannelType) -> bool {
+    match c {
+        .RotationX | .RotationY | .RotationZ => true,
+        _ => false,
+    }
+}
+
+/// True iff this channel is a translation degree of freedom.
+@inline(always)
+pub fn ChannelType.is_position(c: ChannelType) -> bool {
+    !c.is_rotation()
+}
+
+/// Axis along/about which this channel acts.
+@inline(always)
+pub fn ChannelType.axis(c: ChannelType) -> Axis {
+    match c {
+        .PositionX | .RotationX => .X,
+        .PositionY | .RotationY => .Y,
+        .PositionZ | .RotationZ => .Z,
+    }
+}
+
+/// A single channel binding: its degree of freedom and flat index inside every frame.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Channel {
+    pub channel_type: ChannelType,
+    pub motion_index: u64,
+}
+
+/// Construct a `Channel`.
+@inline(always)
+pub fn Channel.new(channel_type: ChannelType, motion_index: u64) -> Channel {
+    Channel { channel_type: channel_type, motion_index: motion_index }
+}
+
+// ---------------------------------------------------------------------------
+// Limits & Skeleton / Animation Model
+// ---------------------------------------------------------------------------
+
+/// Anti-DoS structural limits enforced during `.bvh` parsing.
+@derive(Copy, Eq, Show)
+pub struct BvhLimits {
+    pub max_depth: u64,
+    pub max_joints: u64,
+    pub max_channels: u64,
+    pub max_frames: u64,
+    pub max_motion_values: u64,
+}
+
+/// Generous default safety limits suitable for dense mocap files.
+pub fn BvhLimits.default() -> BvhLimits {
+    BvhLimits {
+        max_depth: 64u64,
+        max_joints: 4_096u64,
+        max_channels: 16_384u64,
+        max_frames: 1_000_000u64,
+        max_motion_values: 64_000_000u64,
+    }
+}
+
+/// Tighter limits for untrusted inputs.
+pub fn BvhLimits.strict() -> BvhLimits {
+    BvhLimits {
+        max_depth: 32u64,
+        max_joints: 512u64,
+        max_channels: 2_048u64,
+        max_frames: 100_000u64,
+        max_motion_values: 4_000_000u64,
+    }
+}
+
+/// Owned skeleton joint in pre-order traversal order (`ROOT` at depth 0).
+@derive(Eq, Show)
+pub struct JointData {
+    pub name: str,
+    pub is_root: bool,
+    pub index: u64,
+    pub parent_index: Option<u64>,
+    pub depth: u64,
+    pub offset: Vec3,
+    pub channels: Vec<Channel>,
+    pub end_site: Option<Vec3>,
+}
+
+/// True iff this joint terminates with an `End Site`.
+@inline(always)
+pub fn JointData.has_end_site(j: JointData) -> bool {
+    j.end_site.is_some()
+}
+
+/// Number of motion channels bound to this joint.
+@inline(always)
+pub fn JointData.num_channels(j: JointData) -> u64 {
+    j.channels.len()
+}
+
+/// Complete owned Biovision Hierarchy (`.bvh`) skeleton and motion animation.
+@derive(Eq, Show)
+pub struct Bvh {
+    pub joints: Vec<JointData>,
+    pub motion_values: Vec<f64>,
+    pub num_channels: u64,
+    pub num_frames: u64,
+    pub frame_time: f64,
+}
+
+/// Construct an empty `Bvh`.
+pub fn Bvh.new() -> Bvh {
+    Bvh {
+        joints: Vec.new<JointData>(),
+        motion_values: Vec.new<f64>(),
+        num_channels: 0u64,
+        num_frames: 0u64,
+        frame_time: 0.0,
+    }
+}
+
+/// Borrow the root joint (index 0) if the skeleton is non-empty.
+pub fn Bvh.root_joint(b: Bvh) -> Option<view JointData> from { b } {
+    b.joints.get_view(0u64)
+}
+
+/// Collect indices of all `ROOT` joints (supports multi-root `.bvh` files).
+pub fn Bvh.root_indices(b: Bvh) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    let n: u64 = b.joints.len()
+    while i < n {
+        if b.joints[i].is_root {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Borrow a joint by pre-order index without cloning.
+pub fn Bvh.joint(b: Bvh, index: u64) -> Option<view JointData> from { b } {
+    b.joints.get_view(index)
+}
+
+/// Find the first joint index whose exact name equals `name`.
+pub fn Bvh.find_joint(b: Bvh, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = b.joints.len()
+    while i < n {
+        if b.joints[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Collect the direct child joint indices of `parent_index`.
+pub fn Bvh.children_of(b: Bvh, parent_index: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    let n: u64 = b.joints.len()
+    while i < n {
+        if b.joints[i].parent_index is .Some(p) {
+            if p == parent_index {
+                out.push(i)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Borrow the flat `[f64]` channel values for frame `frame_index` without copying.
+pub fn Bvh.frame_slice(b: Bvh, frame_index: u64) -> [f64] from { b } fails { BvhError } {
+    if frame_index >= b.num_frames {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    let start: u64 = frame_index * b.num_channels
+    let end: u64 = start + b.num_channels
+    if end > b.motion_values.len() {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    b.motion_values.view_of()[start..end]
+}
+
+/// Read a single channel value at `(frame_index, channel)`.
+pub fn Bvh.get_motion(b: Bvh, frame_index: u64, channel: Channel) -> f64 fails { BvhError } {
+    if frame_index >= b.num_frames {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    if channel.motion_index >= b.num_channels {
+        fail BvhError.ChannelOutOfBounds { channel: channel.motion_index, len: b.num_channels }
+    }
+    let idx: u64 = frame_index * b.num_channels + channel.motion_index
+    if idx >= b.motion_values.len() {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    b.motion_values[idx]
+}
+
+/// Update a single channel value at `(frame_index, channel)`.
+pub fn Bvh.set_motion(mut b: Bvh, frame_index: u64, channel: Channel, value: f64) fails { BvhError } {
+    if frame_index >= b.num_frames {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    if channel.motion_index >= b.num_channels {
+        fail BvhError.ChannelOutOfBounds { channel: channel.motion_index, len: b.num_channels }
+    }
+    let idx: u64 = frame_index * b.num_channels + channel.motion_index
+    if idx >= b.motion_values.len() {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    b.motion_values[idx] = value
+}
+
+/// Append a new frame of length `b.num_channels`.
+pub fn Bvh.push_frame(mut b: Bvh, values: [f64]) fails { BvhError } {
+    if values.len() != b.num_channels {
+        fail BvhError.IncorrectFrameLength { expected: b.num_channels, actual: values.len() }
+    }
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        b.motion_values.push(values[i])
+        i += 1u64
+    }
+    b.num_frames += 1u64
+}
+
+/// Insert a frame of length `b.num_channels` at `frame_index` (`0..=b.num_frames`).
+pub fn Bvh.insert_frame(mut b: Bvh, frame_index: u64, values: [f64]) fails { BvhError } {
+    if frame_index > b.num_frames {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    if values.len() != b.num_channels {
+        fail BvhError.IncorrectFrameLength { expected: b.num_channels, actual: values.len() }
+    }
+    let nc: u64 = b.num_channels
+    let insert_at: u64 = frame_index * nc
+    let old_len: u64 = b.motion_values.len()
+    let k: u64 = 0u64
+    while k < nc {
+        b.motion_values.push(0.0)
+        k += 1u64
+    }
+    // Shift tail right by `nc`
+    let tail: u64 = old_len
+    while tail > insert_at {
+        tail -= 1u64
+        b.motion_values[tail + nc] = b.motion_values[tail]
+    }
+    k = 0u64
+    while k < nc {
+        b.motion_values[insert_at + k] = values[k]
+        k += 1u64
+    }
+    b.num_frames += 1u64
+}
+
+/// Remove the frame at `frame_index`.
+pub fn Bvh.remove_frame(mut b: Bvh, frame_index: u64) fails { BvhError } {
+    if frame_index >= b.num_frames {
+        fail BvhError.FrameOutOfBounds { frame: frame_index, len: b.num_frames }
+    }
+    let nc: u64 = b.num_channels
+    let start: u64 = frame_index * nc
+    let total: u64 = b.motion_values.len()
+    let i: u64 = start + nc
+    while i < total {
+        b.motion_values[i - nc] = b.motion_values[i]
+        i += 1u64
+    }
+    let new_len: u64 = if total >= nc { total - nc } else { 0u64 }
+    b.motion_values.truncate(new_len)
+    b.num_frames -= 1u64
+}
+
+/// Remove all motion frames while keeping the skeleton hierarchy and `frame_time`.
+pub fn Bvh.clear_frames(mut b: Bvh) {
+    b.motion_values.clear()
+    b.num_frames = 0u64
+}
+
+/// Total duration of the animation in seconds (`num_frames * frame_time`).
+@inline(always)
+pub fn Bvh.duration(b: Bvh) -> f64 {
+    b.frame_time * b.num_frames.to_f64()
+}
+
+/// Nominal frame rate in frames per second (`0.0` if `frame_time <= 0.0`).
+@inline(always)
+pub fn Bvh.fps(b: Bvh) -> f64 {
+    if b.frame_time > 0.0 { 1.0 / b.frame_time } else { 0.0 }
+}
+
+/// Frame duration in whole nanoseconds (matches `Duration::from_nanos((ft * 1e9) as u64)`).
+@inline(always)
+pub fn Bvh.frame_time_nanos(b: Bvh) -> u64 {
+    if b.frame_time <= 0.0 || !b.frame_time.is_finite() {
+        0u64
+    } else {
+        (b.frame_time * 1_000_000_000.0).to_u64()
+    }
+}
+
+/// Structural integrity check for a `Bvh` skeleton and motion buffer.
+pub fn Bvh.validate(b: Bvh) fails { BvhError } {
+    if !b.frame_time.is_finite() || b.frame_time < 0.0 {
+        fail BvhError.InvalidFrameTime { line: 0u64 }
+    }
+    let expected_chan: u64 = 0u64
+    let i: u64 = 0u64
+    let nj: u64 = b.joints.len()
+    while i < nj {
+        let j: view JointData = b.joints[i]
+        if j.index != i {
+            fail BvhError.InvalidHierarchy { joint_index: i }
+        }
+        if j.is_root {
+            if j.depth != 0u64 || j.parent_index.is_some() {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+        } else {
+            let .Some(p) = j.parent_index else {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+            if p >= i {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+            if j.depth != b.joints[p].depth + 1u64 {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+        }
+        let ci: u64 = 0u64
+        let nc: u64 = j.channels.len()
+        while ci < nc {
+            if j.channels[ci].motion_index != expected_chan {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+            expected_chan += 1u64
+            ci += 1u64
+        }
+        i += 1u64
+    }
+    if expected_chan != b.num_channels {
+        fail BvhError.InvalidHierarchy { joint_index: nj }
+    }
+    let expected_vals: u64 = b.num_frames * b.num_channels
+    if b.motion_values.len() != expected_vals {
+        fail BvhError.MotionCountMismatch {
+            expected: expected_vals,
+            actual: b.motion_values.len(),
+            expected_frames: b.num_frames,
+            expected_channels: b.num_channels,
+        }
+    }
+}

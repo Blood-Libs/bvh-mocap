@@ -1,0 +1,368 @@
+/// Property tests (`std.Tape`), streaming/owned equivalence properties,
+/// SO(3) rotation invariants, writer round-trip properties, and zero-trap fuzz tests.
+namespace bvh_mocap
+
+priv fn tape_eighth(mut t: std.Tape, lo_eighths: i64, hi_eighths: i64) -> f64 {
+    let span: u64 = (hi_eighths - lo_eighths).to_u64()
+    let raw: i64 = lo_eighths + t.uint_span(0u64, span).to_i64()
+    raw.to_f64() * 0.125
+}
+
+priv fn tape_vec3(mut t: std.Tape) -> Vec3 {
+    Vec3.new(
+        tape_eighth(mut t, -400i64, 400i64),
+        tape_eighth(mut t, -400i64, 400i64),
+        tape_eighth(mut t, -400i64, 400i64),
+    )
+}
+
+priv fn random_rot_order(mut t: std.Tape) -> [ChannelType; 3] {
+    match t.pick(6u64) {
+        0u64 => [.RotationZ, .RotationX, .RotationY],
+        1u64 => [.RotationX, .RotationY, .RotationZ],
+        2u64 => [.RotationY, .RotationX, .RotationZ],
+        3u64 => [.RotationZ, .RotationY, .RotationX],
+        4u64 => [.RotationX, .RotationZ, .RotationY],
+        _ => [.RotationY, .RotationZ, .RotationX],
+    }
+}
+
+priv fn build_random_bvh(mut t: std.Tape) -> Bvh {
+    let joints: Vec<JointData> = Vec.new<JointData>()
+    let next_ch: u64 = 0u64
+
+    let n_roots: u64 = t.uint_span(1u64, 2u64)
+    let ri: u64 = 0u64
+    while ri < n_roots {
+        let root_idx: u64 = joints.len()
+        let root_chans: Vec<Channel> = Vec.new<Channel>()
+        let r_order: [ChannelType; 3] = random_rot_order(mut t)
+        root_chans.push(Channel.new(.PositionX, next_ch))
+        root_chans.push(Channel.new(.PositionY, next_ch + 1u64))
+        root_chans.push(Channel.new(.PositionZ, next_ch + 2u64))
+        root_chans.push(Channel.new(r_order[0u64], next_ch + 3u64))
+        root_chans.push(Channel.new(r_order[1u64], next_ch + 4u64))
+        root_chans.push(Channel.new(r_order[2u64], next_ch + 5u64))
+        next_ch += 6u64
+
+        let n_chains: u64 = t.uint_span(1u64, 3u64)
+        joints.push(JointData {
+            name: "Root_$ri",
+            is_root: true,
+            index: root_idx,
+            parent_index: .None,
+            depth: 0u64,
+            offset: tape_vec3(mut t),
+            channels: move root_chans,
+            end_site: .None,
+        })
+
+        let ci: u64 = 0u64
+        while ci < n_chains {
+            let chain_len: u64 = t.uint_span(1u64, 3u64)
+            let parent_idx: u64 = root_idx
+            let depth: u64 = 1u64
+            let step: u64 = 0u64
+            while step < chain_len {
+                let j_idx: u64 = joints.len()
+                let chans: Vec<Channel> = Vec.new<Channel>()
+                let ord: [ChannelType; 3] = random_rot_order(mut t)
+                let k_ch: u64 = if t.pick(5u64) == 0u64 { 0u64 } else { 3u64 }
+                let k: u64 = 0u64
+                while k < k_ch {
+                    chans.push(Channel.new(ord[k], next_ch))
+                    next_ch += 1u64
+                    k += 1u64
+                }
+                let is_leaf: bool = step + 1u64 == chain_len
+                let es: Option<Vec3> = if is_leaf && t.bool() {
+                    .Some(tape_vec3(mut t))
+                } else {
+                    .None
+                }
+                joints.push(JointData {
+                    name: "J_${ri}_${ci}_${step}",
+                    is_root: false,
+                    index: j_idx,
+                    parent_index: .Some(parent_idx),
+                    depth: depth,
+                    offset: tape_vec3(mut t),
+                    channels: move chans,
+                    end_site: es,
+                })
+                parent_idx = j_idx
+                depth += 1u64
+                step += 1u64
+            }
+            ci += 1u64
+        }
+        ri += 1u64
+    }
+
+    let n_frames: u64 = t.uint_span(0u64, 6u64)
+    let total_vals: u64 = n_frames * next_ch
+    let motion: Vec<f64> = Vec.with_capacity<f64>(total_vals)
+    let vi: u64 = 0u64
+    while vi < total_vals {
+        motion.push(tape_eighth(mut t, -1440i64, 1440i64))
+        vi += 1u64
+    }
+
+    let ft: f64 = match t.pick(3u64) {
+        0u64 => 0.0083333,
+        1u64 => 0.0166667,
+        _ => 0.0333333,
+    }
+
+    Bvh {
+        joints: move joints,
+        motion_values: move motion,
+        num_channels: next_ch,
+        num_frames: n_frames,
+        frame_time: ft,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_check_counts(raw: [u8]) -> (u64, u64, u64, u64) fails { BvhError } {
+    let st: BvhStream = BvhStream.new(raw)
+    let jn: u64 = 0u64
+    let chn: u64 = 0u64
+    loop {
+        let .Some(js) = st.next_joint(raw)? else { break }
+        jn += 1u64
+        chn += js.channel_count.to_u64()
+    }
+    let hdr: MotionHeader = st.read_motion_header(raw)?
+    let cur: FrameCursor = FrameCursor.from_header(hdr)
+    let vn: u64 = 0u64
+    loop {
+        let .Some(_) = cur.next_value(raw)? else { break }
+        vn += 1u64
+    }
+    (jn, chn, hdr.num_frames, vn)
+}
+
+test "property_random_bvh_writer_parser_stream_and_fk_round_trip" {
+    let seed: u64 = 1u64
+    while seed <= 30u64 {
+        let t: std.Tape = std.tape.fresh(seed * 7919u64)
+        let orig: Bvh = build_random_bvh(mut t)
+        orig.validate()?
+
+        let serialized: str = to_bvh(orig)?
+        let parsed: Bvh = parse_str(serialized)?
+        assert parsed == orig
+
+        let raw: [u8] = serialized
+        let (jn, chn, fn_cnt, vn) = stream_check_counts(raw)?
+        assert jn == orig.joints.len()
+        assert chn == orig.num_channels
+        assert fn_cnt == orig.num_frames
+        assert vn == orig.motion_values.len()
+
+        // Forward kinematics must produce finite coordinates and orthonormal matrices
+        if orig.num_frames > 0u64 {
+            let pose: SkeletonPose = eval_pose_world(parsed, 0u64)?
+            assert pose.joints.len() == orig.joints.len()
+            let i: u64 = 0u64
+            while i < pose.joints.len() {
+                let jp: view JointPose = pose.joints[i]
+                assert jp.world_position.x.is_finite()
+                assert jp.world_position.y.is_finite()
+                assert jp.world_position.z.is_finite()
+                assert (jp.world_rotation.det() - 1.0).abs() < 1e-9
+                i += 1u64
+            }
+        }
+        seed += 1u64
+    }
+}
+
+test "property_so3_rotation_matrices_preserve_det_and_length" {
+    let seed: u64 = 1u64
+    while seed <= 40u64 {
+        let t: std.Tape = std.tape.fresh(seed * 1299709u64)
+        let ax: f64 = tape_eighth(mut t, -2880i64, 2880i64)
+        let ay: f64 = tape_eighth(mut t, -2880i64, 2880i64)
+        let az: f64 = tape_eighth(mut t, -2880i64, 2880i64)
+        let v: Vec3 = tape_vec3(mut t)
+
+        let r: Mat3 = Mat3.mul(Mat3.mul(Mat3.rot_z_deg(az), Mat3.rot_x_deg(ax)), Mat3.rot_y_deg(ay))
+        assert (r.det() - 1.0).abs() < 1e-11
+
+        let rt_r: Mat3 = Mat3.mul(r.transpose(), r)
+        assert (rt_r.m00 - 1.0).abs() < 1e-11
+        assert (rt_r.m11 - 1.0).abs() < 1e-11
+        assert (rt_r.m22 - 1.0).abs() < 1e-11
+        assert rt_r.m01.abs() < 1e-11 && rt_r.m02.abs() < 1e-11 && rt_r.m12.abs() < 1e-11
+
+        let rv: Vec3 = Mat3.mul_vec3(r, v)
+        assert (rv.length() - v.length()).abs() < 1e-9
+        seed += 1u64
+    }
+}
+
+test "property_float_format_and_fast_parse_round_trip" {
+    let seed: u64 = 1u64
+    while seed <= 100u64 {
+        let t: std.Tape = std.tape.fresh(seed * 3571u64)
+        let val: f64 = tape_eighth(mut t, -100_000i64, 100_000i64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_f64_formatted(mut buf, val, 6u64, true)
+        let parsed: f64 = parse_f64_fast(buf.view_of())?
+        assert (parsed - val).abs() < 1e-12
+        seed += 1u64
+    }
+}
+
+test "property_stream_matches_owned_values_element_by_element" {
+    let seed: u64 = 1u64
+    while seed <= 15u64 {
+        let t: std.Tape = std.tape.fresh(seed * 9973u64)
+        let orig: Bvh = build_random_bvh(mut t)
+        let text: str = to_bvh(orig)?
+        let raw: [u8] = text
+
+        let st: BvhStream = BvhStream.new(raw)
+        let ji: u64 = 0u64
+        loop {
+            let .Some(js) = st.next_joint(raw)? else { break }
+            let ej: view JointData = orig.joints[ji]
+            assert bytes_eq_str(js.name_bytes(raw), ej.name)
+            assert js.is_root == ej.is_root
+            assert js.parent_index == ej.parent_index
+            assert js.depth == ej.depth
+            assert js.offset == ej.offset
+            assert js.channel_count.to_u64() == ej.channels.len()
+            let ci: u64 = 0u64
+            while ci < ej.channels.len() {
+                assert js.channel(ci) == .Some(ej.channels[ci])
+                ci += 1u64
+            }
+            assert js.has_end_site == ej.end_site.is_some()
+            ji += 1u64
+        }
+        assert ji == orig.joints.len()
+
+        let hdr: MotionHeader = st.read_motion_header(raw)?
+        let cur: FrameCursor = FrameCursor.from_header(hdr)
+        let vi: u64 = 0u64
+        loop {
+            let .Some(v) = cur.next_value(raw)? else { break }
+            assert v == orig.motion_values[vi]
+            vi += 1u64
+        }
+        assert vi == orig.motion_values.len()
+        seed += 1u64
+    }
+}
+
+test "fuzz_zero_traps_on_arbitrary_and_adversarial_bvh_inputs" {
+    let tokens: [str; 16] = [
+        "HIERARCHY", "ROOT", "JOINT", "End", "Site", "OFFSET", "CHANNELS",
+        "MOTION", "Frames:", "Frame Time:", "{", "}", "Xposition", "Zrotation",
+        "-12.5e-2", "0",
+    ]
+    let strict: BvhLimits = BvhLimits.strict()
+    let seed: u64 = 1u64
+    while seed <= 80u64 {
+        let t: std.Tape = std.tape.fresh(seed * 104729u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let parts: u64 = t.uint_span(0u64, 28u64)
+        let i: u64 = 0u64
+        while i < parts {
+            let kind: u64 = t.pick(4u64)
+            if kind == 0u64 {
+                buf.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            } else if kind == 1u64 {
+                buf.push_str(tokens[t.pick(16u64)])
+                buf.push_byte(if t.bool() { 32u8 } else { 10u8 })
+            } else if kind == 2u64 {
+                buf.push_str(tokens[t.pick(16u64)])
+            } else {
+                buf.push_byte(match t.pick(6u64) {
+                    0u64 => 123u8,
+                    1u64 => 125u8,
+                    2u64 => 58u8,
+                    3u64 => 45u8,
+                    4u64 => 46u8,
+                    _ => 101u8,
+                })
+            }
+            i += 1u64
+        }
+        let raw: [u8] = buf.view_of()
+
+        // 1. Owned parser never traps
+        let owned_safe: bool = match try parse_bytes_with_limits(raw, strict) {
+            .Ok(b) => {
+                let _ = try b.validate()
+                true
+            },
+            .Err(_) => true,
+        }
+        assert owned_safe
+
+        // 2. Zero-alloc streaming never traps and terminates linearly
+        let st: BvhStream = BvhStream.with_limits(strict)
+        let j_steps: u64 = 0u64
+        let stream_ok: bool = true
+        loop {
+            match try st.next_joint(raw) {
+                .Ok(opt) => match opt {
+                    .Some(_) => { j_steps += 1u64 },
+                    .None => break,
+                },
+                .Err(_) => {
+                    stream_ok = false
+                    break
+                },
+            }
+        }
+        assert j_steps <= raw.len() + 2u64
+        if stream_ok {
+            match try st.read_motion_header(raw) {
+                .Ok(hdr) => {
+                    let cur: FrameCursor = FrameCursor.from_header(hdr)
+                    let v_steps: u64 = 0u64
+                    loop {
+                        match try cur.next_value(raw) {
+                            .Ok(opt) => match opt {
+                                .Some(_) => { v_steps += 1u64 },
+                                .None => break,
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                    assert v_steps <= raw.len() + 2u64
+                },
+                .Err(_) => {},
+            }
+        }
+
+        // 3. Fast float scanner never traps
+        let _ = scan_f64_at(raw, 0u64)
+
+        seed += 1u64
+    }
+}
+
+test "extra_bvh_error_line_accessor_coverage" {
+    assert BvhError.EmptyInput.line() == 0u64
+    assert BvhError.MissingHierarchy { line: 3u64 }.line() == 3u64
+    assert BvhError.InvalidOffset { line: 7u64, axis: .Z }.line() == 7u64
+    assert BvhError.InvalidMotionValue { line: 42u64, frame: 2u64, channel: 5u64 }.line() == 42u64
+    assert BvhError.MotionCountMismatch {
+        expected: 10u64,
+        actual: 8u64,
+        expected_frames: 2u64,
+        expected_channels: 5u64,
+    }.line() == 0u64
+}
+
+test "extra_eval_pose_rejects_out_of_bounds_and_bad_slice_len" {
+    let bvh: Bvh = parse_str(SIMPLE_BVH)?
+    assert (try eval_pose_world(bvh, 99u64)) is .Err(.FrameOutOfBounds { .. })
+    assert (try eval_pose_from_values(bvh, [0.0, 0.0])) is .Err(.IncorrectFrameLength { expected: 9u64, actual: 2u64 })
+}

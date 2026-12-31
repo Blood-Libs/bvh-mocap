@@ -1,0 +1,599 @@
+/// Unit and integration tests for `bvh_mocap` fast float parsing, `HIERARCHY` &
+/// `MOTION` parsing, error diagnostics, `BvhLimits`, frame editing, and zero-alloc
+/// streaming (`@budget(max_heap_allocs: 0)`).
+namespace bvh_mocap
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv const SIMPLE_BVH: str = """
+HIERARCHY
+ROOT Base
+{
+    OFFSET 0.0 0.0 0.0
+    CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+    JOINT End
+    {
+        OFFSET 0.0 0.0 15.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        End Site
+        {
+            OFFSET 0.0 0.0 30.0
+        }
+    }
+}
+MOTION
+Frames: 2
+Frame Time: 0.033333333
+0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+"""
+
+priv const HUMANOID_BVH: str = """
+HIERARCHY
+ROOT Hips
+{
+  OFFSET 0.0000 0.0000 0.0000
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Chest
+  {
+    OFFSET -0.25 10.5 0.125
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftShoulder
+    {
+      OFFSET 16.0 -3.0 2.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT LeftWrist
+      {
+        OFFSET 2.5 -22.5 1.0
+        CHANNELS 3 Zrotation Xrotation Yrotation
+        End Site
+        {
+          OFFSET 1.5 -14.0 1.125
+        }
+      }
+    }
+    JOINT RightShoulder
+    {
+      OFFSET -16.0 -3.0 2.0
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET -2.0 -20.0 1.0
+      }
+    }
+    JOINT Head
+    {
+      OFFSET 0.0 11.5 4.5
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 0.0 18.0 0.5
+      }
+    }
+  }
+  JOINT LeftHip
+  {
+    OFFSET 9.25 -0.125 3.5
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT LeftAnkle
+    {
+      OFFSET 0.25 -38.5 -4.25
+      CHANNELS 3 Zrotation Xrotation Yrotation
+      End Site
+      {
+        OFFSET 1.25 -7.5 17.75
+      }
+    }
+  }
+  JOINT RightHip
+  {
+    OFFSET -9.25 -0.125 3.5
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    End Site
+    {
+      OFFSET -1.25 -46.0 13.5
+    }
+  }
+}
+MOTION
+Frames:	2
+Frame Time:	0.0083333
+-44.0 93.5 229.125 -8.0 -20.25 -7.5 5.75 17.5 -3.0 15.75 -32.75 -86.5 -4.25 -2.25 -19.5 -18.75 -29.25 74.0 -2.5 -4.875 -9.0 19.75 10.5 -4.625 -13.875 -4.625 8.25 12.5 12.75 -5.0
+-43.5 93.75 229.0 -7.5 -20.0 -7.25 5.5 17.25 -3.25 16.0 -32.5 -86.25 -4.0 -2.5 -19.75 -18.5 -29.0 74.25 -2.75 -4.75 -9.125 19.5 10.75 -4.5 -13.75 -4.5 8.5 12.25 12.5 -5.25
+"""
+
+test "float_fast_parses_decimals_scientific_and_rejects_invalid" {
+    assert parse_f64_fast("0")? == 0.0
+    assert parse_f64_fast("-0.0")? == 0.0
+    assert parse_f64_fast("+42.125")? == 42.125
+    assert parse_f64_fast("-180.875")? == -180.875
+    assert parse_f64_fast(".5")? == 0.5
+    assert parse_f64_fast("5.")? == 5.0
+    assert approx(parse_f64_fast("1.25e-4")?, 0.000125, 1e-15)
+    assert approx(parse_f64_fast("-3.5E+2")?, -350.0, 1e-12)
+    assert approx(parse_f64_fast("0.0333333333333333333")?, 0.03333333333333333, 1e-15)
+    assert parse_f32_fast("-12.375")? == -12.375f32
+
+    assert (try parse_f64_fast("")).is_err()
+    assert (try parse_f64_fast(".")).is_err()
+    assert (try parse_f64_fast("-")).is_err()
+    assert (try parse_f64_fast("1e")).is_err()
+    assert (try parse_f64_fast("1.2.3")).is_err()
+    assert (try parse_f64_fast("NaN")).is_err()
+    assert (try parse_f64_fast("inf")).is_err()
+    assert (try parse_f64_fast("12abc")).is_err()
+    assert (try parse_f64_fast("1e400")).is_err()
+
+    assert parse_u64_fast("0") == .Some(0u64)
+    assert parse_u64_fast("123456") == .Some(123456u64)
+    assert parse_u64_fast("") == .None
+    assert parse_u64_fast("-1") == .None
+    assert parse_u64_fast("999999999999999999999") == .None
+}
+
+test "parse_simple_bvh_upstream_parity" {
+    let bvh: Bvh = Bvh.from_str(SIMPLE_BVH)?
+    bvh.validate()?
+
+    assert bvh.joints.len() == 2u64
+    assert bvh.num_channels == 9u64
+    assert bvh.num_frames == 2u64
+    assert approx(bvh.frame_time, 0.033333333, 1e-12)
+    assert bvh.frame_time_nanos() == 33_333_333u64
+    assert approx(bvh.duration(), 0.066666666, 1e-12)
+    assert approx(bvh.fps(), 30.0, 0.01)
+
+    let .Some(root) = bvh.root_joint() else { assert false }
+    assert root.is_root
+    assert root.name == "Base"
+    assert root.index == 0u64
+    assert root.parent_index.is_none()
+    assert root.depth == 0u64
+    assert root.offset == Vec3.ZERO
+    assert root.channels.len() == 6u64
+    assert root.channels[0u64] == Channel.new(.PositionX, 0u64)
+    assert root.channels[3u64] == Channel.new(.RotationZ, 3u64)
+    assert root.channels[5u64] == Channel.new(.RotationY, 5u64)
+    assert !root.has_end_site()
+
+    let .Some(end_j) = bvh.joint(1u64) else { assert false }
+    assert !end_j.is_root
+    assert end_j.name == "End"
+    assert end_j.parent_index == .Some(0u64)
+    assert end_j.depth == 1u64
+    assert end_j.offset == Vec3.new(0.0, 0.0, 15.0)
+    assert end_j.channels.len() == 3u64
+    assert end_j.channels[0u64] == Channel.new(.RotationZ, 6u64)
+    assert end_j.channels[2u64] == Channel.new(.RotationY, 8u64)
+    assert end_j.end_site == .Some(Vec3.new(0.0, 0.0, 30.0))
+
+    let f0: [f64] = bvh.frame_slice(0u64)?
+    let f1: [f64] = bvh.frame_slice(1u64)?
+    assert f0.len() == 9u64
+    assert f1.len() == 9u64
+    assert f0[0u64] == 0.0 && f0[8u64] == 0.0
+    assert f1[0u64] == 1.0 && f1[8u64] == 1.0
+}
+
+test "parse_nonstandard_multiline_and_case_insensitive_formatting" {
+    let weird: str = """
+    hierarchy ROOT Base {
+        Offset 0.0 0.0
+        0.0
+        Channels 6
+        Xposition
+        Yposition
+        Zposition
+        Zrotation
+        Xrotation
+        Yrotation
+        Joint End {
+            Offset
+            0.0
+            15.0
+            0.0
+            CHANNELS 3 Zrotation
+            Xrotation Yrotation
+            end site { Offset 0.0 0.0 30.0 }
+        }
+        Joint
+        End2
+            { Offset 15.0 0.0 0.0
+            Channels 3 Zrotation Xrotation
+            Yrotation
+            End
+            Site
+            {
+                Offset
+                30.0
+                0.0
+                0.0
+            }
+    }}
+    motion Frames : 2
+    Frame
+
+
+    Time
+    :
+    0.0333333333333333333
+
+    0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+    """
+    let bvh: Bvh = parse_str(weird)?
+    bvh.validate()?
+    assert bvh.joints.len() == 3u64
+    assert bvh.joints[0u64].name == "Base"
+    assert bvh.joints[1u64].name == "End"
+    assert bvh.joints[1u64].offset == Vec3.new(0.0, 15.0, 0.0)
+    assert bvh.joints[1u64].end_site == .Some(Vec3.new(0.0, 0.0, 30.0))
+    assert bvh.joints[2u64].name == "End2"
+    assert bvh.joints[2u64].parent_index == .Some(0u64)
+    assert bvh.joints[2u64].offset == Vec3.new(15.0, 0.0, 0.0)
+    assert bvh.joints[2u64].end_site == .Some(Vec3.new(30.0, 0.0, 0.0))
+    assert bvh.num_channels == 12u64
+    assert bvh.num_frames == 2u64
+    assert bvh.frame_slice(1u64)?[11u64] == 1.0
+}
+
+test "parse_humanoid_multi_branch_hierarchy_and_navigation" {
+    let bvh: Bvh = parse_str(HUMANOID_BVH)?
+    bvh.validate()?
+
+    assert bvh.joints.len() == 9u64
+    assert bvh.num_channels == 30u64
+    assert bvh.num_frames == 2u64
+    assert approx(bvh.frame_time, 0.0083333, 1e-12)
+
+    assert bvh.find_joint("Hips") == .Some(0u64)
+    assert bvh.find_joint("Chest") == .Some(1u64)
+    assert bvh.find_joint("LeftWrist") == .Some(3u64)
+    assert bvh.find_joint("RightHip") == .Some(8u64)
+    assert bvh.find_joint("NonExistent").is_none()
+
+    let hips_kids: Vec<u64> = bvh.children_of(0u64)
+    assert hips_kids.len() == 3u64
+    assert hips_kids[0u64] == 1u64 // Chest
+    assert hips_kids[1u64] == 6u64 // LeftHip
+    assert hips_kids[2u64] == 8u64 // RightHip
+
+    let chest_kids: Vec<u64> = bvh.children_of(1u64)
+    assert chest_kids.len() == 3u64
+    assert bvh.joints[chest_kids[0u64]].name == "LeftShoulder"
+    assert bvh.joints[chest_kids[1u64]].name == "RightShoulder"
+    assert bvh.joints[chest_kids[2u64]].name == "Head"
+
+    // Check channel continuity and exact parsed motion values
+    assert bvh.joints[8u64].channels[2u64].motion_index == 29u64
+    assert bvh.get_motion(0u64, bvh.joints[0u64].channels[0u64])? == -44.0
+    assert bvh.get_motion(1u64, bvh.joints[8u64].channels[2u64])? == -5.25
+}
+
+test "parse_joint_names_with_spaces_and_colons_mixamo_style" {
+    let text: str = """
+HIERARCHY
+ROOT mixamorig:Hips
+{
+  OFFSET 0 0 0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Left Upper Arm
+  {
+    OFFSET 5 10 0
+    CHANNELS 3 Xrotation Yrotation Zrotation
+    End Site
+    {
+      OFFSET 10 0 0
+    }
+  }
+}
+MOTION
+Frames: 1
+Frame Time: 0.016
+1 2 3 4 5 6 7 8 9
+"""
+    let bvh: Bvh = parse_str(text)?
+    assert bvh.joints[0u64].name == "mixamorig:Hips"
+    assert bvh.joints[1u64].name == "Left Upper Arm"
+    assert bvh.joints[1u64].channels[0u64].channel_type == .RotationX
+    assert bvh.joints[1u64].channels[1u64].channel_type == .RotationY
+    assert bvh.joints[1u64].channels[2u64].channel_type == .RotationZ
+}
+
+test "parse_multiple_roots_root_end_site_and_zero_channels" {
+    let text: str = """
+HIERARCHY
+ROOT ActorA
+{
+  OFFSET 1.0 2.0 3.0
+  CHANNELS 3 Xposition Yposition Zposition
+  End Site
+  {
+    OFFSET 0.0 10.0 0.0
+  }
+}
+ROOT ActorB
+{
+  OFFSET -5.0 0.0 0.0
+  CHANNELS 0
+  JOINT LeafNoEndSite
+  {
+    OFFSET 0.0 4.0 0.0
+    CHANNELS 1 Yrotation
+  }
+}
+MOTION
+Frames: 1
+Frame Time: 0.02
+1.5 2.5 3.5 90.0
+"""
+    let bvh: Bvh = parse_str(text)?
+    bvh.validate()?
+    let roots: Vec<u64> = bvh.root_indices()
+    assert roots.len() == 2u64
+    assert roots[0u64] == 0u64
+    assert roots[1u64] == 1u64
+
+    // Root A keeps both its own OFFSET and its End Site distinct
+    assert bvh.joints[0u64].offset == Vec3.new(1.0, 2.0, 3.0)
+    assert bvh.joints[0u64].end_site == .Some(Vec3.new(0.0, 10.0, 0.0))
+
+    // Root B has 0 channels, child has 1 channel at motion_index 3, no End Site
+    assert bvh.joints[1u64].channels.len() == 0u64
+    assert bvh.joints[2u64].parent_index == .Some(1u64)
+    assert bvh.joints[2u64].channels.len() == 1u64
+    assert bvh.joints[2u64].channels[0u64] == Channel.new(.RotationY, 3u64)
+    assert !bvh.joints[2u64].has_end_site()
+    assert bvh.num_channels == 4u64
+    assert bvh.frame_slice(0u64)?[3u64] == 90.0
+}
+
+test "parse_crlf_line_endings_and_zero_frames" {
+    let text: str = "HIERARCHY\r\nROOT R\r\n{\r\n\tOFFSET 0 0 0\r\n\tCHANNELS 3 Zrotation Xrotation Yrotation\r\n\tEnd Site\r\n\t{\r\n\t\tOFFSET 0 1 0\r\n\t}\r\n}\r\nMOTION\r\nFrames: 0\r\nFrame Time: 0.033333\r\n"
+    let bvh: Bvh = parse_str(text)?
+    bvh.validate()?
+    assert bvh.num_frames == 0u64
+    assert bvh.num_channels == 3u64
+    assert bvh.motion_values.len() == 0u64
+}
+
+test "channel_type_and_axis_metadata" {
+    assert ChannelType.from_str("Xposition") == .Some(.PositionX)
+    assert ChannelType.from_str("yposition") == .Some(.PositionY)
+    assert ChannelType.from_str("ZPOSITION") == .Some(.PositionZ)
+    assert ChannelType.from_str("Xrotation") == .Some(.RotationX)
+    assert ChannelType.from_str("Yrotation") == .Some(.RotationY)
+    assert ChannelType.from_str("Zrotation") == .Some(.RotationZ)
+    assert ChannelType.from_str("Wrotation").is_none()
+    assert ChannelType.from_str("Xpos").is_none()
+
+    assert ChannelType.PositionX.is_position() && !ChannelType.PositionX.is_rotation()
+    assert ChannelType.RotationZ.is_rotation() && !ChannelType.RotationZ.is_position()
+    assert ChannelType.PositionY.axis() == .Y
+    assert ChannelType.RotationZ.as_str() == "Zrotation"
+    assert Axis.X.vector() == Vec3.new(1.0, 0.0, 0.0)
+    assert Axis.Y.as_str() == "y"
+    assert Axis.Z.code() == 2u8
+}
+
+test "parse_errors_hierarchy_and_motion_diagnostics" {
+    assert (try parse_str("")) == .Err(.EmptyInput)
+    assert (try parse_str("   \n\t  ")) == .Err(.EmptyInput)
+
+    let e_hier: Result<Bvh, BvhError> = try parse_str("ROOT Hips {}")
+    assert e_hier is .Err(.MissingHierarchy { .. })
+
+    let e_root: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nMOTION\nFrames: 0\nFrame Time: 0.01\n")
+    assert e_root is .Err(.MissingRoot { .. })
+
+    let e_name: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT\n{\nOFFSET 0 0 0\n}\n")
+    assert e_name is .Err(.MissingJointName { .. })
+
+    let e_open: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\nOFFSET 0 0 0\n")
+    assert e_open is .Err(.ExpectedOpenBrace { .. })
+
+    let e_off: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 1.0 bad 3.0\n}\n")
+    assert e_off is .Err(.InvalidOffset { axis: .Y, .. })
+
+    let e_ch: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 2 Xposition BadChan\n}\n")
+    assert e_ch is .Err(.InvalidChannelType { .. })
+
+    let e_es: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 0\nEnd Wrong\n}\n")
+    assert e_es is .Err(.InvalidEndSite { .. })
+
+    let e_unbal: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 0\nMOTION\n")
+    assert e_unbal is .Err(.UnbalancedBraces { .. })
+
+    let e_nomot: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 0\n}\n")
+    assert e_nomot is .Err(.MissingMotionSection { .. })
+
+    let e_short: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 3 Xposition Yposition Zposition\n}\nMOTION\nFrames: 2\nFrame Time: 0.01\n1 2 3\n")
+    assert e_short is .Err(.MotionCountMismatch { expected: 6u64, actual: 3u64, .. })
+
+    let e_extra: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 2 Xposition Yposition\n}\nMOTION\nFrames: 1\nFrame Time: 0.01\n1 2 3\n")
+    assert e_extra is .Err(.MotionCountMismatch { expected: 2u64, actual: 3u64, .. })
+
+    let e_badval: Result<Bvh, BvhError> = try parse_str("HIERARCHY\nROOT A\n{\nOFFSET 0 0 0\nCHANNELS 2 Xposition Yposition\n}\nMOTION\nFrames: 1\nFrame Time: 0.01\n1.0 nope\n")
+    assert e_badval is .Err(.InvalidMotionValue { frame: 0u64, channel: 1u64, .. })
+}
+
+test "bvh_limits_enforcement" {
+    let lim_depth: BvhLimits = BvhLimits {
+        max_depth: 1u64,
+        max_joints: 100u64,
+        max_channels: 100u64,
+        max_frames: 100u64,
+        max_motion_values: 1000u64,
+    }
+    let r_depth: Result<Bvh, BvhError> = try parse_str_with_limits(SIMPLE_BVH, lim_depth)
+    assert r_depth is .Err(.MaxDepthExceeded { limit: 1u64, .. })
+
+    let lim_joints: BvhLimits = BvhLimits {
+        max_depth: 16u64,
+        max_joints: 1u64,
+        max_channels: 100u64,
+        max_frames: 100u64,
+        max_motion_values: 1000u64,
+    }
+    let r_joints: Result<Bvh, BvhError> = try parse_str_with_limits(SIMPLE_BVH, lim_joints)
+    assert r_joints is .Err(.MaxJointsExceeded { limit: 1u64, .. })
+
+    let lim_ch: BvhLimits = BvhLimits {
+        max_depth: 16u64,
+        max_joints: 100u64,
+        max_channels: 6u64,
+        max_frames: 100u64,
+        max_motion_values: 1000u64,
+    }
+    let r_ch: Result<Bvh, BvhError> = try parse_str_with_limits(SIMPLE_BVH, lim_ch)
+    assert r_ch is .Err(.MaxChannelsExceeded { limit: 6u64, .. })
+
+    let lim_fr: BvhLimits = BvhLimits {
+        max_depth: 16u64,
+        max_joints: 100u64,
+        max_channels: 100u64,
+        max_frames: 1u64,
+        max_motion_values: 1000u64,
+    }
+    let r_fr: Result<Bvh, BvhError> = try parse_str_with_limits(SIMPLE_BVH, lim_fr)
+    assert r_fr is .Err(.MaxFramesExceeded { limit: 1u64, .. })
+}
+
+test "frame_mutation_insert_remove_set_and_clear" {
+    let bvh: Bvh = parse_str(SIMPLE_BVH)?
+    let ch0: Channel = bvh.joints[0u64].channels[0u64]
+    let ch8: Channel = bvh.joints[1u64].channels[2u64]
+
+    bvh.set_motion(0u64, ch0, 42.5)?
+    assert bvh.get_motion(0u64, ch0)? == 42.5
+
+    let f_mid: [f64; 9] = [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+    bvh.insert_frame(1u64, f_mid)?
+    assert bvh.num_frames == 3u64
+    assert bvh.get_motion(1u64, ch8)? == 5.0
+    assert bvh.get_motion(2u64, ch8)? == 1.0
+
+    let f_end: [f64; 9] = [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0]
+    bvh.push_frame(f_end)?
+    assert bvh.num_frames == 4u64
+    assert bvh.get_motion(3u64, ch0)? == 9.0
+
+    bvh.remove_frame(1u64)?
+    assert bvh.num_frames == 3u64
+    assert bvh.get_motion(1u64, ch8)? == 1.0
+    assert bvh.get_motion(2u64, ch0)? == 9.0
+    bvh.validate()?
+
+    assert (try bvh.push_frame([1.0, 2.0])) is .Err(.IncorrectFrameLength { expected: 9u64, actual: 2u64 })
+    assert (try bvh.remove_frame(99u64)) is .Err(.FrameOutOfBounds { .. })
+
+    bvh.clear_frames()
+    assert bvh.num_frames == 0u64
+    assert bvh.motion_values.len() == 0u64
+    bvh.validate()?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_zero_alloc_summary(data: [u8]) -> (u64, u64, u64, f64) fails { BvhError } {
+    let st: BvhStream = BvhStream.new(data)
+    let j_count: u64 = 0u64
+    let name_bytes_total: u64 = 0u64
+    let sum: f64 = 0.0
+
+    loop {
+        let .Some(js) = st.next_joint(data)? else { break }
+        j_count += 1u64
+        name_bytes_total += js.name_bytes(data).len()
+        sum = sum + js.offset.x + js.offset.y + js.offset.z
+        if js.has_end_site {
+            sum = sum + js.end_site.x + js.end_site.y + js.end_site.z
+        }
+    }
+
+    let hdr: MotionHeader = st.read_motion_header(data)?
+    let cursor: FrameCursor = FrameCursor.from_header(hdr)
+    let val_count: u64 = 0u64
+    loop {
+        let .Some(v) = cursor.next_value(data)? else { break }
+        sum = sum + v
+        val_count += 1u64
+    }
+    (j_count, name_bytes_total, val_count, sum)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn stream_read_frame_into_zero_alloc(data: [u8]) -> (u64, f64) fails { BvhError } {
+    let st: BvhStream = BvhStream.new(data)
+    while st.next_joint(data)?.is_some() {}
+    let hdr: MotionHeader = st.read_motion_header(data)?
+    let cursor: FrameCursor = FrameCursor.from_header(hdr)
+    let buf: [f64; 30] = [0.0; 30]
+    let frames_seen: u64 = 0u64
+    let sum: f64 = 0.0
+    while cursor.read_frame_into(data, mut buf)? {
+        frames_seen += 1u64
+        let i: u64 = 0u64
+        while i < 30u64 {
+            sum = sum + buf[i]
+            i += 1u64
+        }
+    }
+    (frames_seen, sum)
+}
+
+test "zero_alloc_streaming_budget_and_owned_equivalence" {
+    let raw: [u8] = HUMANOID_BVH
+    let (jc, nbytes, vcnt, stream_sum) = stream_zero_alloc_summary(raw)?
+    assert jc == 9u64
+    assert vcnt == 60u64
+    assert nbytes > 40u64
+
+    let owned: Bvh = parse_bytes(raw)?
+    let owned_sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < owned.joints.len() {
+        owned_sum = owned_sum + owned.joints[i].offset.x + owned.joints[i].offset.y + owned.joints[i].offset.z
+        if owned.joints[i].end_site is .Some(es) {
+            owned_sum = owned_sum + es.x + es.y + es.z
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < owned.motion_values.len() {
+        owned_sum = owned_sum + owned.motion_values[i]
+        i += 1u64
+    }
+    assert approx(stream_sum, owned_sum, 1e-12)
+
+    let (f_seen, f_sum) = stream_read_frame_into_zero_alloc(raw)?
+    assert f_seen == 2u64
+    let m_sum: f64 = 0.0
+    i = 0u64
+    while i < owned.motion_values.len() {
+        m_sum = m_sum + owned.motion_values[i]
+        i += 1u64
+    }
+    assert approx(f_sum, m_sum, 1e-12)
+}
+
+test "parse_hierarchy_only_skips_motion_requirement" {
+    let skeleton_only: str = """
+HIERARCHY
+ROOT Pelvis
+{
+  OFFSET 0 0 0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Spine
+  {
+    OFFSET 0 12 0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+  }
+}
+"""
+    let joints: Vec<JointData> = parse_hierarchy(skeleton_only)?
+    assert joints.len() == 2u64
+    assert joints[0u64].name == "Pelvis"
+    assert joints[1u64].name == "Spine"
+    assert joints[1u64].parent_index == .Some(0u64)
+}

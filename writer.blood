@@ -1,0 +1,315 @@
+/// Canonical Biovision Hierarchy (`.bvh`) serializer (`BvhWriter`, `WriteOptions`,
+/// `to_bvh`, `to_bvh_with`, `to_bvh_bytes`).
+///
+/// Produces clean, deterministic `.bvh` text supporting single or multiple roots,
+/// leaf joints with or without `End Site`, configurable indentation (`Tabs`,
+/// `Spaces`, `None`), LF/CRLF line endings, and fixed or compact float precision.
+namespace bvh_mocap
+
+/// Indentation style used when serializing the `HIERARCHY` tree.
+@derive(Copy, Eq, Show)
+pub enum IndentStyle {
+    None,
+    Tabs,
+    Spaces { count: u8 },
+}
+
+/// Line ending style used when serializing `.bvh` output.
+@derive(Copy, Eq, Show)
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+/// Formatting options for `BvhWriter`.
+@derive(Copy, Eq, Show)
+pub struct WriteOptions {
+    pub indent: IndentStyle,
+    pub line_ending: LineEnding,
+    /// Fixed decimal places (`0..=9`) for `OFFSET` coordinates, or `.None` for compact trimmed output.
+    pub offset_decimals: Option<u8>,
+    /// Fixed decimal places (`0..=9`) for `Frame Time`, or `.None` for compact trimmed output.
+    pub frame_time_decimals: Option<u8>,
+    /// Fixed decimal places (`0..=9`) for `MOTION` channel values, or `.None` for compact trimmed output.
+    pub motion_decimals: Option<u8>,
+}
+
+/// Default canonical formatting: 2-space indent, Unix `\n`, compact trimmed decimals.
+pub fn WriteOptions.default() -> WriteOptions {
+    WriteOptions {
+        indent: .Spaces { count: 2u8 },
+        line_ending: .Lf,
+        offset_decimals: .None,
+        frame_time_decimals: .None,
+        motion_decimals: .None,
+    }
+}
+
+/// Builder helper: select indentation style.
+pub fn WriteOptions.with_indent(opts: WriteOptions, indent: IndentStyle) -> WriteOptions {
+    WriteOptions {
+        indent: indent,
+        line_ending: opts.line_ending,
+        offset_decimals: opts.offset_decimals,
+        frame_time_decimals: opts.frame_time_decimals,
+        motion_decimals: opts.motion_decimals,
+    }
+}
+
+/// Builder helper: select LF or CRLF line endings.
+pub fn WriteOptions.with_line_ending(opts: WriteOptions, le: LineEnding) -> WriteOptions {
+    WriteOptions {
+        indent: opts.indent,
+        line_ending: le,
+        offset_decimals: opts.offset_decimals,
+        frame_time_decimals: opts.frame_time_decimals,
+        motion_decimals: opts.motion_decimals,
+    }
+}
+
+/// Builder helper: set fixed decimal places for `OFFSET` values.
+pub fn WriteOptions.with_offset_decimals(opts: WriteOptions, decimals: Option<u8>) -> WriteOptions {
+    WriteOptions {
+        indent: opts.indent,
+        line_ending: opts.line_ending,
+        offset_decimals: decimals,
+        frame_time_decimals: opts.frame_time_decimals,
+        motion_decimals: opts.motion_decimals,
+    }
+}
+
+/// Builder helper: set fixed decimal places for `Frame Time`.
+pub fn WriteOptions.with_frame_time_decimals(opts: WriteOptions, decimals: Option<u8>) -> WriteOptions {
+    WriteOptions {
+        indent: opts.indent,
+        line_ending: opts.line_ending,
+        offset_decimals: opts.offset_decimals,
+        frame_time_decimals: decimals,
+        motion_decimals: opts.motion_decimals,
+    }
+}
+
+/// Builder helper: set fixed decimal places for `MOTION` values.
+pub fn WriteOptions.with_motion_decimals(opts: WriteOptions, decimals: Option<u8>) -> WriteOptions {
+    WriteOptions {
+        indent: opts.indent,
+        line_ending: opts.line_ending,
+        offset_decimals: opts.offset_decimals,
+        frame_time_decimals: opts.frame_time_decimals,
+        motion_decimals: decimals,
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, style: IndentStyle, depth: u64) {
+    match style {
+        .None => {},
+        .Tabs => {
+            let i: u64 = 0u64
+            while i < depth {
+                out.push_byte(9u8)
+                i += 1u64
+            }
+        },
+        .Spaces { count } => {
+            let total: u64 = count.to_u64() * depth
+            let i: u64 = 0u64
+            while i < total {
+                out.push_byte(32u8)
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn push_eol(mut out: std.bytes.Bytes, le: LineEnding) {
+    match le {
+        .Lf => out.push_byte(10u8),
+        .Crlf => {
+            out.push_byte(13u8)
+            out.push_byte(10u8)
+        },
+    }
+}
+
+priv fn push_float_opt(mut out: std.bytes.Bytes, v: f64, prec: Option<u8>, default_prec: u64) {
+    match prec {
+        .Some(d) => push_f64_formatted(mut out, v, d.to_u64(), false),
+        .None => push_f64_formatted(mut out, v, default_prec, true),
+    }
+}
+
+/// Stateful canonical `.bvh` writer backed by `std.bytes.Bytes`.
+pub struct BvhWriter {
+    pub options: WriteOptions,
+    priv buf: std.bytes.Bytes,
+}
+
+/// Create a `BvhWriter` with default formatting options.
+pub fn BvhWriter.new() -> BvhWriter {
+    BvhWriter.with_options(WriteOptions.default())
+}
+
+/// Create a `BvhWriter` with custom `WriteOptions`.
+pub fn BvhWriter.with_options(opts: WriteOptions) -> BvhWriter {
+    BvhWriter { options: opts, buf: std.bytes.Bytes.new() }
+}
+
+/// Serialize a `Bvh` structure (hierarchy + motion) into this writer's buffer.
+pub fn BvhWriter.write_bvh(mut w: BvhWriter, bvh: Bvh) fails { BvhError } {
+    bvh.validate()?
+    let opts: WriteOptions = w.options
+    let le: LineEnding = opts.line_ending
+
+    w.buf.push_str("HIERARCHY")
+    push_eol(mut w.buf, le)
+
+    let open_depth: u64 = 0u64
+    let i: u64 = 0u64
+    let nj: u64 = bvh.joints.len()
+    while i < nj {
+        let j: view JointData = bvh.joints[i]
+        let d: u64 = j.depth
+
+        // Close any previously open ancestor scopes down to depth `d`
+        while open_depth > d {
+            open_depth -= 1u64
+            push_indent(mut w.buf, opts.indent, open_depth)
+            w.buf.push_byte(125u8)
+            push_eol(mut w.buf, le)
+        }
+
+        // Joint header + opening brace
+        push_indent(mut w.buf, opts.indent, d)
+        if j.is_root {
+            w.buf.push_str("ROOT ")
+        } else {
+            w.buf.push_str("JOINT ")
+        }
+        w.buf.push_str(j.name)
+        push_eol(mut w.buf, le)
+
+        push_indent(mut w.buf, opts.indent, d)
+        w.buf.push_byte(123u8)
+        push_eol(mut w.buf, le)
+        open_depth = d + 1u64
+
+        // OFFSET
+        push_indent(mut w.buf, opts.indent, d + 1u64)
+        w.buf.push_str("OFFSET ")
+        push_float_opt(mut w.buf, j.offset.x, opts.offset_decimals, 6u64)
+        w.buf.push_byte(32u8)
+        push_float_opt(mut w.buf, j.offset.y, opts.offset_decimals, 6u64)
+        w.buf.push_byte(32u8)
+        push_float_opt(mut w.buf, j.offset.z, opts.offset_decimals, 6u64)
+        push_eol(mut w.buf, le)
+
+        // CHANNELS
+        push_indent(mut w.buf, opts.indent, d + 1u64)
+        w.buf.push_str("CHANNELS ")
+        let nc: u64 = j.channels.len()
+        w.buf.push_u64(nc)
+        let ci: u64 = 0u64
+        while ci < nc {
+            w.buf.push_byte(32u8)
+            w.buf.push_str(j.channels[ci].channel_type.as_str())
+            ci += 1u64
+        }
+        push_eol(mut w.buf, le)
+
+        // Optional End Site
+        if j.end_site is .Some(es) {
+            push_indent(mut w.buf, opts.indent, d + 1u64)
+            w.buf.push_str("End Site")
+            push_eol(mut w.buf, le)
+            push_indent(mut w.buf, opts.indent, d + 1u64)
+            w.buf.push_byte(123u8)
+            push_eol(mut w.buf, le)
+            push_indent(mut w.buf, opts.indent, d + 2u64)
+            w.buf.push_str("OFFSET ")
+            push_float_opt(mut w.buf, es.x, opts.offset_decimals, 6u64)
+            w.buf.push_byte(32u8)
+            push_float_opt(mut w.buf, es.y, opts.offset_decimals, 6u64)
+            w.buf.push_byte(32u8)
+            push_float_opt(mut w.buf, es.z, opts.offset_decimals, 6u64)
+            push_eol(mut w.buf, le)
+            push_indent(mut w.buf, opts.indent, d + 1u64)
+            w.buf.push_byte(125u8)
+            push_eol(mut w.buf, le)
+        }
+
+        i += 1u64
+    }
+
+    // Close all remaining open scopes
+    while open_depth > 0u64 {
+        open_depth -= 1u64
+        push_indent(mut w.buf, opts.indent, open_depth)
+        w.buf.push_byte(125u8)
+        push_eol(mut w.buf, le)
+    }
+
+    // MOTION section
+    w.buf.push_str("MOTION")
+    push_eol(mut w.buf, le)
+    w.buf.push_str("Frames: ")
+    w.buf.push_u64(bvh.num_frames)
+    push_eol(mut w.buf, le)
+    w.buf.push_str("Frame Time: ")
+    push_float_opt(mut w.buf, bvh.frame_time, opts.frame_time_decimals, 9u64)
+    push_eol(mut w.buf, le)
+
+    let nc_total: u64 = bvh.num_channels
+    let f: u64 = 0u64
+    while f < bvh.num_frames {
+        let base: u64 = f * nc_total
+        let c: u64 = 0u64
+        while c < nc_total {
+            if c > 0u64 {
+                w.buf.push_byte(32u8)
+            }
+            push_float_opt(mut w.buf, bvh.motion_values[base + c], opts.motion_decimals, 6u64)
+            c += 1u64
+        }
+        push_eol(mut w.buf, le)
+        f += 1u64
+    }
+}
+
+/// Consume this writer and return the raw serialized UTF-8 bytes.
+pub fn BvhWriter.into_bytes(move w: BvhWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Convert the written buffer into an owned UTF-8 `str`.
+pub fn BvhWriter.to_str(w: BvhWriter) -> str fails { BvhError } {
+    bytes_to_str(w.buf.view_of(), 0u64)?
+}
+
+/// Serialize a `Bvh` to a canonical UTF-8 `.bvh` string with default options.
+pub fn to_bvh(bvh: Bvh) -> str fails { BvhError } {
+    to_bvh_with(bvh, WriteOptions.default())?
+}
+
+/// Serialize a `Bvh` to a UTF-8 `.bvh` string using custom `WriteOptions`.
+pub fn to_bvh_with(bvh: Bvh, opts: WriteOptions) -> str fails { BvhError } {
+    let w: BvhWriter = BvhWriter.with_options(opts)
+    w.write_bvh(bvh)?
+    w.to_str()?
+}
+
+/// Serialize a `Bvh` to raw UTF-8 bytes using custom `WriteOptions`.
+pub fn to_bvh_bytes(bvh: Bvh, opts: WriteOptions) -> Vec<u8> fails { BvhError } {
+    let w: BvhWriter = BvhWriter.with_options(opts)
+    w.write_bvh(bvh)?
+    w.into_bytes()
+}
+
+/// Convenience method on `Bvh` to serialize with default options.
+pub fn Bvh.to_bvh(b: Bvh) -> str fails { BvhError } {
+    to_bvh(b)?
+}
+
+/// Convenience method on `Bvh` to serialize with custom `WriteOptions`.
+pub fn Bvh.to_bvh_with(b: Bvh, opts: WriteOptions) -> str fails { BvhError } {
+    to_bvh_with(b, opts)?
+}

@@ -1,0 +1,106 @@
+/// Owned `.bvh` parser built directly on top of the zero-allocation streaming
+/// engine (`BvhStream` + `FrameCursor`), guaranteeing structural and numerical
+/// equivalence between owned and streaming APIs.
+namespace bvh_mocap
+
+/// Materialize a `JointSpan` into an owned `JointData`.
+priv fn materialize_joint(js: JointSpan, data: [u8]) -> JointData fails { BvhError } {
+    let name: str = bytes_to_str(js.name.slice(data), js.name.start)?
+    let nc: u64 = js.channel_count.to_u64()
+    let chans: Vec<Channel> = Vec.with_capacity<Channel>(nc)
+    let i: u64 = 0u64
+    while i < nc {
+        let .Some(ch) = js.channel(i) else {
+            fail BvhError.InvalidChannelType { line: 0u64, offset: js.name.start }
+        }
+        chans.push(ch)
+        i += 1u64
+    }
+    let es: Option<Vec3> = if js.has_end_site { .Some(js.end_site) } else { .None }
+    JointData {
+        name: move name,
+        is_root: js.is_root,
+        index: js.index,
+        parent_index: js.parent_index,
+        depth: js.depth,
+        offset: js.offset,
+        channels: move chans,
+        end_site: es,
+    }
+}
+
+/// Parse only the `HIERARCHY` section into an owned `Vec<JointData>`.
+pub fn parse_hierarchy_with_limits(data: [u8], limits: BvhLimits) -> Vec<JointData> fails { BvhError } {
+    let stream: BvhStream = BvhStream.with_limits(limits)
+    let joints: Vec<JointData> = Vec.new<JointData>()
+    loop {
+        let .Some(js) = stream.next_joint(data)? else { break }
+        joints.push(materialize_joint(js, data)?)
+    }
+    joints
+}
+
+/// Parse only the `HIERARCHY` section with default limits.
+pub fn parse_hierarchy(data: [u8]) -> Vec<JointData> fails { BvhError } {
+    parse_hierarchy_with_limits(data, BvhLimits.default())?
+}
+
+/// Parse a complete `.bvh` file from raw bytes using custom `BvhLimits`.
+pub fn parse_bytes_with_limits(data: [u8], limits: BvhLimits) -> Bvh fails { BvhError } {
+    let stream: BvhStream = BvhStream.with_limits(limits)
+    let joints: Vec<JointData> = Vec.new<JointData>()
+    loop {
+        let .Some(js) = stream.next_joint(data)? else { break }
+        joints.push(materialize_joint(js, data)?)
+    }
+
+    let hdr: MotionHeader = stream.read_motion_header(data)?
+    let total: u64 = hdr.num_frames * hdr.num_channels
+    let values: Vec<f64> = Vec.with_capacity<f64>(total)
+
+    let cursor: FrameCursor = FrameCursor.from_header(hdr)
+    loop {
+        let .Some(v) = cursor.next_value(data)? else { break }
+        values.push(v)
+    }
+
+    Bvh {
+        joints: move joints,
+        motion_values: move values,
+        num_channels: hdr.num_channels,
+        num_frames: hdr.num_frames,
+        frame_time: hdr.frame_time,
+    }
+}
+
+/// Parse a complete `.bvh` file from raw bytes using default `BvhLimits`.
+pub fn parse_bytes(data: [u8]) -> Bvh fails { BvhError } {
+    parse_bytes_with_limits(data, BvhLimits.default())?
+}
+
+/// Parse a complete `.bvh` file from a UTF-8 `str` using default `BvhLimits`.
+pub fn parse_str(text: str) -> Bvh fails { BvhError } {
+    let raw: [u8] = text
+    parse_bytes(raw)?
+}
+
+/// Parse a complete `.bvh` file from a UTF-8 `str` using custom `BvhLimits`.
+pub fn parse_str_with_limits(text: str, limits: BvhLimits) -> Bvh fails { BvhError } {
+    let raw: [u8] = text
+    parse_bytes_with_limits(raw, limits)?
+}
+
+/// Convenience associated constructors on `Bvh` (mirroring `bvh_anim::Bvh::from_*`).
+pub fn Bvh.from_bytes(data: [u8]) -> Bvh fails { BvhError } {
+    parse_bytes(data)?
+}
+
+/// Parse a `Bvh` from bytes with custom limits.
+pub fn Bvh.from_bytes_with_limits(data: [u8], limits: BvhLimits) -> Bvh fails { BvhError } {
+    parse_bytes_with_limits(data, limits)?
+}
+
+/// Parse a `Bvh` from a `str`.
+pub fn Bvh.from_str(text: str) -> Bvh fails { BvhError } {
+    parse_str(text)?
+}

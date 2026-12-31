@@ -1,0 +1,132 @@
+# `bvh_mocap` — Pure Blood Biovision Hierarchy (`.bvh`) 3D Motion Capture Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bvh-mocap@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room pure **Blood `v0.0.26`** codec for the **Biovision Hierarchy (`.bvh`)**
+3D skeletal motion capture format — combining behavioral parity with
+[`burtonageo/bvh_anim`](https://github.com/burtonageo/bvh_anim) (`0.4.0`), a
+**zero-allocation streaming hierarchy & frame reader**, a fast ASCII float scanner,
+exact Euler-order **forward kinematics**, and a canonical `.bvh` writer.
+
+## Capabilities & Scope
+
+- **Full `HIERARCHY` Parser (`stream.blood`, `parser.blood`):**
+  - Case-insensitive keywords (`HIERARCHY`, `ROOT`, `JOINT`, `End Site`, `OFFSET`,
+    `CHANNELS`, `MOTION`, `Frames:`, `Frame Time:`), Unix `\n` and Windows `\r\n`,
+    tabs/multiple spaces, and freeform multiline formatting.
+  - Joint names with spaces (`Left Upper Arm`) or namespaces (`mixamorig:Hips`),
+    multiple `ROOT` skeletons in one file, `CHANNELS 0`, leaf joints with or without
+    `End Site`, and `ROOT` joints with direct `End Site` (without clobbering root `OFFSET`).
+  - All 6 channel types (`Xposition`, `Yposition`, `Zposition`, `Xrotation`,
+    `Yrotation`, `Zrotation`) in arbitrary Euler order (`ZYX`, `XYZ`, `YXZ`, `ZXY`, ...)
+    preserving exact flat `motion_index`.
+  - Anti-DoS `BvhLimits` (`max_depth`, `max_joints`, `max_channels`, `max_frames`,
+    `max_motion_values`).
+- **Zero-Allocation Streaming Reader (`BvhStream` + `FrameCursor`):**
+  - Streams `JointSpan` records in pre-order and `MOTION` scalar/frame values directly
+    over borrowed `[u8]` slices with **zero heap allocations** (proven under
+    `@budget(max_heap_allocs: 0)`).
+  - Backed by `float_fast.blood` (Clinger exact `f64` fast path with scientific
+    notation `e`/`E` and finite bounds checks).
+- **Forward Kinematics & Skeleton Utilities (`kinematics.blood`):**
+  - `eval_pose_world`, `eval_pose_from_values`, `eval_rest_pose`: computes 3D world
+    positions `(x, y, z)`, orthonormal 3×3 `Mat3` rotations composing each joint's
+    declared Euler channel order, and `End Site` world coordinates.
+  - `compute_frame_bounds`, `compute_animation_bounds`, `bone_length`,
+    `skeleton_total_bone_length`, `duration()`, `fps()`, and `validate()`.
+- **Canonical Writer (`writer.blood`):**
+  - `BvhWriter`, `WriteOptions`, `to_bvh`, `to_bvh_with`, `to_bvh_bytes` with
+    configurable `IndentStyle` (`Tabs`, `Spaces`, `None`), `LineEnding` (`Lf`, `Crlf`),
+    and per-section decimal precision (`offset_decimals`, `frame_time_decimals`,
+    `motion_decimals`).
+
+## Installation
+
+Add `bvh_mocap` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_mocap_app"
+    src: "."
+    deps: [
+        Dep { name: "bvh_mocap", git: "https://github.com/Blood-Libs/bvh-mocap", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Parsing & Evaluating Forward Kinematics
+
+```blood
+let bvh: bvh_mocap.Bvh = bvh_mocap.parse_str(src)?
+bvh.validate()?
+
+let pose: bvh_mocap.SkeletonPose = bvh_mocap.eval_pose_world(bvh, 0u64)?
+let bounds: bvh_mocap.BoundingBox = bvh_mocap.compute_animation_bounds(bvh)?
+let roundtrip: str = bvh.to_bvh()?
+```
+
+### Zero-Allocation Streaming (`@budget(max_heap_allocs: 0)`)
+
+```blood
+let stream: bvh_mocap.BvhStream = bvh_mocap.BvhStream.new(raw)
+loop {
+    let .Some(joint) = stream.next_joint(raw)? else { break }
+    let name_bytes: [u8] = joint.name_bytes(raw)
+    let _ = (name_bytes.len(), joint.offset, joint.channel_count)
+}
+
+let hdr: bvh_mocap.MotionHeader = stream.read_motion_header(raw)?
+let cursor: bvh_mocap.FrameCursor = bvh_mocap.FrameCursor.from_header(hdr)
+loop {
+    let .Some(val) = cursor.next_value(raw)? else { break }
+    let _ = val
+}
+```
+
+### Custom Canonical Writing
+
+```blood
+let opts: bvh_mocap.WriteOptions = bvh_mocap.WriteOptions.default()
+    .with_indent(.Spaces { count: 4u8 })
+    .with_line_ending(.Lf)
+    .with_offset_decimals(.Some(4u8))
+    .with_motion_decimals(.Some(3u8))
+let text: str = bvh_mocap.to_bvh_with(bvh, opts)?
+```
+
+## Coverage & Parity Matrix vs `bvh_anim 0.4.0`
+
+| Area | Feature | Status | Notes |
+|---|---|---|---|
+| Hierarchy | `HIERARCHY`, `ROOT`, `JOINT`, `End Site`, `OFFSET`, `CHANNELS` | Complete | Case-insensitive, multiline-safe, multiple `ROOT`s, spaces/colons in joint names |
+| Channels | All 6 DOFs (`X/Y/Zposition`, `X/Y/Zrotation`) + `motion_index` | Complete | Arbitrary Euler order preserved per joint; supports `CHANNELS 0` |
+| Motion | `MOTION`, `Frames:`, `Frame Time:`, flat motion matrix | Complete | `f64` precision + `parse_f32_fast` helper; exact count verification |
+| Streaming | Zero-alloc `BvhStream` + `FrameCursor` (`next_value`, `read_frame_into`) | Complete | Proven `@budget(max_heap_allocs: 0)` (extends beyond `bvh_anim`) |
+| Frame Editing | `get_motion`, `set_motion`, `push_frame`, `insert_frame`, `remove_frame`, `clear_frames` | Complete | Bounds-checked with structured `BvhError` |
+| Forward Kinematics | `eval_pose_world`, `eval_rest_pose`, `Mat3` Euler chains, `BoundingBox`, bone lengths | Complete | Extends beyond `bvh_anim` with exact channel-order FK |
+| Writer | `BvhWriter`, `WriteOptions`, `to_bvh`, `to_bvh_with`, `to_bvh_bytes` | Complete | Supports multi-root & leaves without `End Site` cleanly |
+| Safety | `BvhLimits` (`max_depth`, `max_joints`, `max_channels`, `max_frames`, `max_motion_values`) | Complete | 0 `unsafe`, 0 panics/traps on adversarial inputs |
+| Binary/C FFI | `bvh_anim` optional `ffi`/`cbindgen` C API & `bvh!` Rust proc/decl macro | Not applicable | Pure Blood library (`caps: []`, freestanding WASM32) |
+
+## Known Limitations
+
+- `BvhStream` enforces a maximum hierarchy depth of `MAX_STREAM_DEPTH = 64` and at most `MAX_JOINT_CHANNELS = 9` channels per single joint (covering all standard 6-DOF BVH skeletons with headroom).
+- Scale channels (`Xscale`/`Yscale`/`Zscale`, non-standard vendor extensions outside the Biovision BVH spec) are not currently part of `ChannelType`.
+
+## Verification
+
+```bash
+blood check
+blood lint
+blood test --engine vm
+blood test --engine native
+```
+
+## License
+
+MIT — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).

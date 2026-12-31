@@ -1,0 +1,241 @@
+/// Forward kinematics (FK) and 3D skeletal geometry utilities for `.bvh` animations.
+///
+/// Follows the standard Biovision right-handed convention:
+/// - Each joint's local offset is translated by any `Xposition`/`Yposition`/`Zposition`
+///   channels present on that joint.
+/// - Rotational channels (`Xrotation`, `Yrotation`, `Zrotation`, in degrees) are
+///   composed in the **exact channel order** declared in the joint's `CHANNELS` line:
+///   `R_local = R_ch0 * R_ch1 * ... * R_chK` (intrinsic Euler chain).
+/// - Global transform of joint `j` with parent `p`:
+///   `world_pos(j) = world_pos(p) + world_rot(p) * local_pos(j)`
+///   `world_rot(j) = world_rot(p) * R_local(j)`.
+namespace bvh_mocap
+
+/// Evaluated world-space pose of a single skeleton joint (and optional `End Site`).
+@derive(Eq, Show)
+pub struct JointPose {
+    pub joint_index: u64,
+    pub world_position: Vec3,
+    pub world_rotation: Mat3,
+    pub end_site_world_position: Option<Vec3>,
+}
+
+/// Evaluated world-space poses for all joints at a specific frame.
+@derive(Eq, Show)
+pub struct SkeletonPose {
+    pub frame_index: u64,
+    pub joints: Vec<JointPose>,
+}
+
+/// Axis-aligned 3D bounding box.
+@derive(Copy, Eq, Show)
+pub struct BoundingBox {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub valid: bool,
+}
+
+/// Empty (invalid) bounding box.
+pub const BoundingBox.EMPTY: BoundingBox = BoundingBox {
+    min: Vec3.ZERO,
+    max: Vec3.ZERO,
+    valid: false,
+}
+
+/// Expand a bounding box to include point `p`.
+@inline
+pub fn BoundingBox.expand(mut bb: BoundingBox, p: Vec3) {
+    if !bb.valid {
+        bb.min = p
+        bb.max = p
+        bb.valid = true
+    } else {
+        bb.min = Vec3.min_comp(bb.min, p)
+        bb.max = Vec3.max_comp(bb.max, p)
+    }
+}
+
+/// Geometric center of the bounding box (`Vec3.ZERO` if empty).
+@inline
+pub fn BoundingBox.center(bb: BoundingBox) -> Vec3 {
+    if !bb.valid {
+        Vec3.ZERO
+    } else {
+        Vec3.scale(Vec3.add(bb.min, bb.max), 0.5)
+    }
+}
+
+/// Extents `(max - min)` of the bounding box (`Vec3.ZERO` if empty).
+@inline
+pub fn BoundingBox.size(bb: BoundingBox) -> Vec3 {
+    if !bb.valid {
+        Vec3.ZERO
+    } else {
+        Vec3.sub(bb.max, bb.min)
+    }
+}
+
+/// Evaluate world-space positions and 3×3 rotation matrices for every joint given a
+/// flat `[f64]` slice of channel values (`frame_values.len() == bvh.num_channels`).
+pub fn eval_pose_from_values(bvh: Bvh, frame_values: [f64]) -> Vec<JointPose> fails { BvhError } {
+    if frame_values.len() != bvh.num_channels {
+        fail BvhError.IncorrectFrameLength {
+            expected: bvh.num_channels,
+            actual: frame_values.len(),
+        }
+    }
+
+    let nj: u64 = bvh.joints.len()
+    let poses: Vec<JointPose> = Vec.with_capacity<JointPose>(nj)
+    let i: u64 = 0u64
+    while i < nj {
+        let j: view JointData = bvh.joints[i]
+        let tx: f64 = 0.0
+        let ty: f64 = 0.0
+        let tz: f64 = 0.0
+        let r_local: Mat3 = Mat3.identity()
+
+        let ci: u64 = 0u64
+        let nc: u64 = j.channels.len()
+        while ci < nc {
+            let ch: Channel = j.channels[ci]
+            if ch.motion_index >= frame_values.len() {
+                fail BvhError.ChannelOutOfBounds {
+                    channel: ch.motion_index,
+                    len: frame_values.len(),
+                }
+            }
+            let val: f64 = frame_values[ch.motion_index]
+            match ch.channel_type {
+                .PositionX => { tx = tx + val },
+                .PositionY => { ty = ty + val },
+                .PositionZ => { tz = tz + val },
+                .RotationX => { r_local = Mat3.mul(r_local, Mat3.rot_x_deg(val)) },
+                .RotationY => { r_local = Mat3.mul(r_local, Mat3.rot_y_deg(val)) },
+                .RotationZ => { r_local = Mat3.mul(r_local, Mat3.rot_z_deg(val)) },
+            }
+            ci += 1u64
+        }
+
+        let local_pos: Vec3 = Vec3.new(j.offset.x + tx, j.offset.y + ty, j.offset.z + tz)
+
+        let world_pos: Vec3 = local_pos
+        let world_rot: Mat3 = move r_local
+        if j.parent_index is .Some(p_idx) {
+            if p_idx >= poses.len() {
+                fail BvhError.InvalidHierarchy { joint_index: i }
+            }
+            let parent_pose: view JointPose = poses[p_idx]
+            world_pos = Vec3.add(
+                parent_pose.world_position,
+                Mat3.mul_vec3(parent_pose.world_rotation, local_pos),
+            )
+            world_rot = Mat3.mul(parent_pose.world_rotation, world_rot)
+        }
+
+        let es_world: Option<Vec3> = match j.end_site {
+            .Some(es) => .Some(Vec3.add(world_pos, Mat3.mul_vec3(world_rot, es))),
+            .None => .None,
+        }
+
+        poses.push(JointPose {
+            joint_index: i,
+            world_position: world_pos,
+            world_rotation: move world_rot,
+            end_site_world_position: es_world,
+        })
+        i += 1u64
+    }
+
+    poses
+}
+
+/// Evaluate world-space pose of all joints and `End Site`s at `frame_index`.
+pub fn eval_pose_world(bvh: Bvh, frame_index: u64) -> SkeletonPose fails { BvhError } {
+    let vals: [f64] = bvh.frame_slice(frame_index)?
+    let poses: Vec<JointPose> = eval_pose_from_values(bvh, vals)?
+    SkeletonPose { frame_index: frame_index, joints: move poses }
+}
+
+/// Evaluate the bind / rest pose (all channel values equal to `0.0`).
+pub fn eval_rest_pose(bvh: Bvh) -> Vec<JointPose> fails { BvhError } {
+    let zeros: Vec<f64> = Vec.filled<f64>(bvh.num_channels, 0.0)
+    eval_pose_from_values(bvh, zeros.view_of())?
+}
+
+/// Compute the 3D world-space bounding box of a single frame (joints + `End Site`s).
+pub fn compute_frame_bounds(bvh: Bvh, frame_index: u64) -> BoundingBox fails { BvhError } {
+    let pose: SkeletonPose = eval_pose_world(bvh, frame_index)?
+    let bb: BoundingBox = BoundingBox.EMPTY
+    let i: u64 = 0u64
+    let n: u64 = pose.joints.len()
+    while i < n {
+        let jp: view JointPose = pose.joints[i]
+        bb.expand(jp.world_position)
+        if jp.end_site_world_position is .Some(ep) {
+            bb.expand(ep)
+        }
+        i += 1u64
+    }
+    bb
+}
+
+/// Compute the 3D world-space bounding box across every frame of the animation
+/// (falls back to rest pose if `num_frames == 0`).
+pub fn compute_animation_bounds(bvh: Bvh) -> BoundingBox fails { BvhError } {
+    let bb: BoundingBox = BoundingBox.EMPTY
+    if bvh.num_frames == 0u64 {
+        let rest: Vec<JointPose> = eval_rest_pose(bvh)?
+        let i: u64 = 0u64
+        let n: u64 = rest.len()
+        while i < n {
+            bb.expand(rest[i].world_position)
+            if rest[i].end_site_world_position is .Some(ep) {
+                bb.expand(ep)
+            }
+            i += 1u64
+        }
+        return bb
+    }
+
+    let f: u64 = 0u64
+    while f < bvh.num_frames {
+        let vals: [f64] = bvh.frame_slice(f)?
+        let poses: Vec<JointPose> = eval_pose_from_values(bvh, vals)?
+        let i: u64 = 0u64
+        let n: u64 = poses.len()
+        while i < n {
+            bb.expand(poses[i].world_position)
+            if poses[i].end_site_world_position is .Some(ep) {
+                bb.expand(ep)
+            }
+            i += 1u64
+        }
+        f += 1u64
+    }
+    bb
+}
+
+/// Euclidean length of a bone offset vector.
+@inline(always)
+pub fn bone_length(offset: Vec3) -> f64 {
+    offset.length()
+}
+
+/// Sum of bone segment lengths across all child joints and `End Site`s.
+pub fn skeleton_total_bone_length(bvh: Bvh) -> f64 {
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    let n: u64 = bvh.joints.len()
+    while i < n {
+        let j: view JointData = bvh.joints[i]
+        if !j.is_root {
+            sum = sum + j.offset.length()
+        }
+        if j.end_site is .Some(es) {
+            sum = sum + es.length()
+        }
+        i += 1u64
+    }
+    sum
+}

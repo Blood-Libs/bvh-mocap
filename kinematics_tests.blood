@@ -1,0 +1,253 @@
+/// Forward kinematics (FK), Euler channel order composition, bounding box,
+/// bone geometry, and canonical writer round-trip tests for `bvh_mocap`.
+namespace bvh_mocap
+
+priv fn vec3_approx(a: Vec3, b: Vec3, eps: f64) -> bool {
+    (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps && (a.z - b.z).abs() <= eps
+}
+
+priv fn mat3_approx_identity(m: Mat3, eps: f64) -> bool {
+    (m.m00 - 1.0).abs() <= eps && m.m01.abs() <= eps && m.m02.abs() <= eps
+        && m.m10.abs() <= eps && (m.m11 - 1.0).abs() <= eps && m.m12.abs() <= eps
+        && m.m20.abs() <= eps && m.m21.abs() <= eps && (m.m22 - 1.0).abs() <= eps
+}
+
+priv const FK_CHAIN_ZXY: str = """
+HIERARCHY
+ROOT Base
+{
+  OFFSET 1.0 2.0 3.0
+  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation
+  JOINT Arm
+  {
+    OFFSET 10.0 0.0 0.0
+    CHANNELS 3 Zrotation Xrotation Yrotation
+    End Site
+    {
+      OFFSET 5.0 0.0 0.0
+    }
+  }
+}
+MOTION
+Frames: 4
+Frame Time: 0.01
+0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+10.0 -2.0 7.0 0.0 0.0 0.0 0.0 0.0 0.0
+0.0 0.0 0.0 90.0 0.0 0.0 0.0 0.0 0.0
+0.0 0.0 0.0 90.0 0.0 0.0 90.0 0.0 0.0
+"""
+
+test "fk_rest_pose_and_root_translation" {
+    let bvh: Bvh = parse_str(FK_CHAIN_ZXY)?
+
+    let rest: Vec<JointPose> = eval_rest_pose(bvh)?
+    assert rest.len() == 2u64
+    assert vec3_approx(rest[0u64].world_position, Vec3.new(1.0, 2.0, 3.0), 1e-12)
+    assert vec3_approx(rest[1u64].world_position, Vec3.new(11.0, 2.0, 3.0), 1e-12)
+    let .Some(es0) = rest[1u64].end_site_world_position else { assert false }
+    assert vec3_approx(es0, Vec3.new(16.0, 2.0, 3.0), 1e-12)
+
+    // Frame 1 adds root translation (10, -2, 7) to root offset (1, 2, 3) -> (11, 0, 10)
+    let p1: SkeletonPose = eval_pose_world(bvh, 1u64)?
+    assert p1.frame_index == 1u64
+    assert vec3_approx(p1.joints[0u64].world_position, Vec3.new(11.0, 0.0, 10.0), 1e-12)
+    assert vec3_approx(p1.joints[1u64].world_position, Vec3.new(21.0, 0.0, 10.0), 1e-12)
+    let .Some(es1) = p1.joints[1u64].end_site_world_position else { assert false }
+    assert vec3_approx(es1, Vec3.new(26.0, 0.0, 10.0), 1e-12)
+}
+
+test "fk_chained_z_rotations_and_end_site" {
+    let bvh: Bvh = parse_str(FK_CHAIN_ZXY)?
+
+    // Frame 2: Base rotates +90 deg around Z -> (10,0,0) becomes (0,10,0), tip at (1, 17, 3)
+    let p2: SkeletonPose = eval_pose_world(bvh, 2u64)?
+    assert vec3_approx(p2.joints[0u64].world_position, Vec3.new(1.0, 2.0, 3.0), 1e-12)
+    assert vec3_approx(p2.joints[1u64].world_position, Vec3.new(1.0, 12.0, 3.0), 1e-12)
+    let .Some(es2) = p2.joints[1u64].end_site_world_position else { assert false }
+    assert vec3_approx(es2, Vec3.new(1.0, 17.0, 3.0), 1e-12)
+
+    // Frame 3: Base +90 deg Z AND Arm +90 deg Z -> Arm world rot is +180 deg Z,
+    // so End Site offset (5,0,0) maps to (-5,0,0) -> (1 - 5, 12, 3) = (-4, 12, 3)
+    let p3: SkeletonPose = eval_pose_world(bvh, 3u64)?
+    assert vec3_approx(p3.joints[1u64].world_position, Vec3.new(1.0, 12.0, 3.0), 1e-12)
+    let .Some(es3) = p3.joints[1u64].end_site_world_position else { assert false }
+    assert vec3_approx(es3, Vec3.new(-4.0, 12.0, 3.0), 1e-12)
+
+    // Verify rotation matrices stay orthonormal with det == +1
+    let r: view Mat3 = p3.joints[1u64].world_rotation
+    assert (r.det() - 1.0).abs() < 1e-12
+    assert mat3_approx_identity(Mat3.mul(r, r.transpose()), 1e-12)
+}
+
+test "fk_right_handed_rotations_x_y_z_and_euler_order_sensitivity" {
+    // Compare Z-X order vs X-Z order with identical angles (Z=90, X=90) on offset (0, 10, 0).
+    // In Z-X: R = Rz(90) * Rx(90):
+    //   Rx(90) * (0,10,0) = (0,0,10)
+    //   Rz(90) * (0,0,10) = (0,0,10)
+    // In X-Z: R = Rx(90) * Rz(90):
+    //   Rz(90) * (0,10,0) = (-10,0,0)
+    //   Rx(90) * (-10,0,0) = (-10,0,0)
+    let bvh_zx: str = """
+HIERARCHY
+ROOT R
+{
+  OFFSET 0 0 0
+  CHANNELS 2 Zrotation Xrotation
+  End Site
+  {
+    OFFSET 0 10 0
+  }
+}
+MOTION
+Frames: 1
+Frame Time: 0.01
+90 90
+"""
+    let bvh_xz: str = """
+HIERARCHY
+ROOT R
+{
+  OFFSET 0 0 0
+  CHANNELS 2 Xrotation Zrotation
+  End Site
+  {
+    OFFSET 0 10 0
+  }
+}
+MOTION
+Frames: 1
+Frame Time: 0.01
+90 90
+"""
+    let p_zx: SkeletonPose = eval_pose_world(parse_str(bvh_zx)?, 0u64)?
+    let p_xz: SkeletonPose = eval_pose_world(parse_str(bvh_xz)?, 0u64)?
+
+    let .Some(tip_zx) = p_zx.joints[0u64].end_site_world_position else { assert false }
+    let .Some(tip_xz) = p_xz.joints[0u64].end_site_world_position else { assert false }
+
+    assert vec3_approx(tip_zx, Vec3.new(0.0, 0.0, 10.0), 1e-11)
+    assert vec3_approx(tip_xz, Vec3.new(-10.0, 0.0, 0.0), 1e-11)
+
+    // Verify Ry(90) maps (0,0,1) -> (1,0,0)
+    let v_ry: Vec3 = Mat3.mul_vec3(Mat3.rot_y_deg(90.0), Vec3.new(0.0, 0.0, 1.0))
+    assert vec3_approx(v_ry, Vec3.new(1.0, 0.0, 0.0), 1e-12)
+}
+
+test "fk_bounding_box_and_bone_lengths" {
+    let bvh: Bvh = parse_str(FK_CHAIN_ZXY)?
+
+    assert (bone_length(Vec3.new(3.0, 4.0, 0.0)) - 5.0).abs() < 1e-12
+    // Arm offset (10,0,0) + End Site (5,0,0) = 15.0 (root offset excluded from bone chain length)
+    assert (skeleton_total_bone_length(bvh) - 15.0).abs() < 1e-12
+
+    let bb0: BoundingBox = compute_frame_bounds(bvh, 0u64)?
+    assert bb0.valid
+    assert vec3_approx(bb0.min, Vec3.new(1.0, 2.0, 3.0), 1e-12)
+    assert vec3_approx(bb0.max, Vec3.new(16.0, 2.0, 3.0), 1e-12)
+    assert vec3_approx(bb0.center(), Vec3.new(8.5, 2.0, 3.0), 1e-12)
+    assert vec3_approx(bb0.size(), Vec3.new(15.0, 0.0, 0.0), 1e-12)
+
+    let bb_all: BoundingBox = compute_animation_bounds(bvh)?
+    assert bb_all.valid
+    // Min x = -4 (frame 3 tip), Max x = 26 (frame 1 tip), Min y = 0 (frame 1), Max y = 17 (frame 2 tip)
+    assert vec3_approx(bb_all.min, Vec3.new(-4.0, 0.0, 3.0), 1e-11)
+    assert vec3_approx(bb_all.max, Vec3.new(26.0, 17.0, 10.0), 1e-11)
+}
+
+test "fk_bounds_on_zero_frame_bvh_uses_rest_pose" {
+    let text: str = """
+HIERARCHY
+ROOT R
+{
+  OFFSET 0 0 0
+  CHANNELS 3 Zrotation Xrotation Yrotation
+  End Site
+  {
+    OFFSET 0 10 0
+  }
+}
+MOTION
+Frames: 0
+Frame Time: 0.033
+"""
+    let bvh: Bvh = parse_str(text)?
+    let bb: BoundingBox = compute_animation_bounds(bvh)?
+    assert bb.valid
+    assert vec3_approx(bb.min, Vec3.ZERO, 1e-12)
+    assert vec3_approx(bb.max, Vec3.new(0.0, 10.0, 0.0), 1e-12)
+}
+
+test "writer_options_and_canonical_round_trip" {
+    let orig: Bvh = parse_str(HUMANOID_BVH)?
+
+    // Default options (2 spaces, LF, compact decimals)
+    let text1: str = orig.to_bvh()?
+    let rt1: Bvh = parse_str(text1)?
+    assert rt1 == orig
+
+    // Tabs + CRLF + fixed decimals
+    let opts: WriteOptions = WriteOptions.default()
+        .with_indent(.Tabs)
+        .with_line_ending(.Crlf)
+        .with_offset_decimals(.Some(4u8))
+        .with_frame_time_decimals(.Some(7u8))
+        .with_motion_decimals(.Some(3u8))
+    let text2: str = orig.to_bvh_with(opts)?
+    assert text2.contains("\r\n")
+    assert text2.contains("\tOFFSET ")
+    assert text2.contains("Frame Time: 0.0083333\r\n")
+    let rt2: Bvh = parse_str(text2)?
+    assert rt2 == orig
+
+    // NoIndentation + bytes output
+    let opts3: WriteOptions = WriteOptions.default().with_indent(.None)
+    let bytes3: Vec<u8> = to_bvh_bytes(orig, opts3)?
+    let rt3: Bvh = parse_bytes(bytes3.view_of())?
+    assert rt3 == orig
+}
+
+test "writer_round_trip_multiple_roots_and_leaf_without_end_site" {
+    let text: str = """
+HIERARCHY
+ROOT First
+{
+  OFFSET 1.25 -2.5 3.75
+  CHANNELS 3 Xposition Yposition Zposition
+  JOINT ChildNoSite
+  {
+    OFFSET 0.5 1.0 0.0
+    CHANNELS 1 Zrotation
+  }
+}
+ROOT Second
+{
+  OFFSET -4.0 0.0 2.0
+  CHANNELS 3 Zrotation Xrotation Yrotation
+  End Site
+  {
+    OFFSET 0.0 8.0 0.0
+  }
+}
+MOTION
+Frames: 2
+Frame Time: 0.0125
+1.0 2.0 3.0 45.0 10.0 -10.0 20.0
+-1.5 2.5 -3.5 -45.0 0.0 15.0 -5.0
+"""
+    let orig: Bvh = parse_str(text)?
+    let out: str = to_bvh(orig)?
+    let reparsed: Bvh = parse_str(out)?
+    assert reparsed == orig
+}
+
+test "vec3_math_utilities" {
+    let a: Vec3 = Vec3.new(1.0, 2.0, 3.0)
+    let b: Vec3 = Vec3.new(4.0, -5.0, 6.0)
+    assert Vec3.add(a, b) == Vec3.new(5.0, -3.0, 9.0)
+    assert Vec3.sub(b, a) == Vec3.new(3.0, -7.0, 3.0)
+    assert Vec3.dot(a, b) == 12.0
+    assert Vec3.cross(Axis.X.vector(), Axis.Y.vector()) == Axis.Z.vector()
+    assert (Vec3.distance(Vec3.ZERO, Vec3.new(0.0, 3.0, 4.0)) - 5.0).abs() < 1e-12
+    let arr: [f32; 3] = a.to_f32_array()
+    assert arr[0u64] == 1.0f32 && arr[1u64] == 2.0f32 && arr[2u64] == 3.0f32
+}
