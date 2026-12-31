@@ -1,7 +1,7 @@
 # `bvh_mocap` — Pure Blood Biovision Hierarchy (`.bvh`) 3D Motion Capture Codec
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bvh-mocap@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bvh-mocap@v0.1.0 --name bvh_mocap` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room pure **Blood `v0.0.26`** codec for the **Biovision Hierarchy (`.bvh`)**
@@ -126,6 +126,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bvh_anim` 0.4.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`15918707525499683580`), ABBA interleaving, and `5×` liveness gates. Full harness and all 228 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 223-bvh-mocap Benchmark Workload (Biovision Hierarchy `.bvh` 3D Motion Capture Parsing)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.495 ms/call | 1.197 ms/call | **Blood 2.42× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1892 KiB | 2500 KiB | -24% |
+| **Native ELF binary** (stripped release) | 157.6 KiB | 357.7 KiB | -56% |
+| **Release build time** (cold) | 1.7s | 7.1s | 4.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.998 ms/call | 1.641 ms/call | **Blood 1.64× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 19.2 KiB / **7.0 KiB** | 139.1 KiB / 57.6 KiB | -88% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 11.7 KiB / **5.8 KiB** | 100.2 KiB / 49.8 KiB | -88% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0` (0.63s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.42× faster natively** (`0.495 ms` vs `1.197 ms`) and **Blood is 1.64× faster in WASM32** (-88% `Oz` gz), with `0 unsafe`, `caps: []`, -56% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
