@@ -1,8 +1,18 @@
 # `bvh_mocap` — Pure Blood Biovision Hierarchy (`.bvh`) 3D Motion Capture Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bvh-mocap@v0.1.0 --name bvh_mocap` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/bvh-mocap/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/bvh-mocap/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/bvh-mocap@v0.1.0 --name bvh_mocap`
+> **Docs & Benchmarks:** [blood-libs.github.io/bvh-mocap/](https://blood-libs.github.io/bvh-mocap/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.495 ms | 1.197 ms | **Blood 2.42× faster** |
+| WASM32 `Oz` gz | 5.8 KiB | 49.8 KiB | -88% |
+| Native ELF / RSS | 157.6 KiB / 1892 KiB | 357.7 KiB / 2500 KiB | -56% ELF |
+| LLVM Tests | 28/28 passed (0.63s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room pure **Blood `v0.0.26`** codec for the **Biovision Hierarchy (`.bvh`)**
 3D skeletal motion capture format — combining behavioral parity with
